@@ -1,0 +1,10 @@
+/target/
+*.exe
+*.zip
+*.log
+*.key
+*.pem
+.env*
+client-id.txt
+audio.json
+soloist/
