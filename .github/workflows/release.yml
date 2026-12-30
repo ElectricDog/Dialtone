@@ -1,0 +1,44 @@
+name: Windows release
+on:
+  push:
+    branches: [main]
+    paths: [Cargo.toml]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency: dialtone-windows-release
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Locate the Windows resource compiler
+        shell: pwsh
+        run: |
+          $rc = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin\*\x64\rc.exe' | Sort-Object FullName -Descending | Select-Object -First 1
+          if (!$rc) { throw 'Windows SDK missing' }
+          $rc.DirectoryName >> $env:GITHUB_PATH
+      - name: Test, build and package
+        shell: pwsh
+        run: |
+          cargo test --locked --release
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo build --locked --release --bin desktop
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Copy-Item target/release/desktop.exe Dialtone.exe
+          Compress-Archive -Path Dialtone.exe,README.md,THIRD-PARTY.txt -DestinationPath Dialtone-Windows-x64.zip
+      - name: Publish a new stable version
+        if: github.ref == 'refs/heads/main'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $version = (cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
+          if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'Expected a stable version' }
+          gh release create "v$version" Dialtone.exe Dialtone-Windows-x64.zip --target $env:GITHUB_SHA --title "Dialtone Studio $version" --notes "Windows x64. Use Dialtone-Windows-x64.zip for first install. Existing installations can use Check for updates. Spotify Soloist is supplied separately."
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
