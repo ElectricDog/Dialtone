@@ -333,6 +333,7 @@ impl App {
             Event::Transferred(d) => {
                 self.error.clear();
                 self.studio.skipped.clear();
+                self.modes = Default::default();
                 self.studio.remote = d.id;
                 self.now = Now::default();
                 self.now.device = d.name;
@@ -532,6 +533,7 @@ impl App {
                 self.studio.skipped.clear();
                 self.set_panel(h, Panel::Closed)?;
                 if i == 0 {
+                    self.modes = Default::default();
                     self.studio.remote = None;
                     if let Some(s) = &self.live {
                         self.now = s.engine.now.borrow().clone();
@@ -671,7 +673,7 @@ impl App {
                     Hit::Shuffle => format!("shuffle?state={}", !self.now.shuffle),
                     Hit::Repeat => format!(
                         "repeat?state={}",
-                        if self.now.repeat { "off" } else { "context" }
+                        if self.now.repeat.enabled() { "off" } else { "context" }
                     ),
                     Hit::Seek => format!(
                         "seek?position_ms={}",

@@ -346,6 +346,33 @@ impl Paint<'_> {
         self.text(r, s, font, if primary { INK } else { FG }, DT_CENTER);
         self.zones.push((r, action));
     }
+    fn mode(&mut self, r: RECT, hit: Hit, label: &str, pending: bool, mini: bool) {
+        let (icon, name) = if hit == Hit::Shuffle {
+            ("\u{e8b1}", "Shuffle")
+        } else {
+            ("\u{e8ee}", "Repeat")
+        };
+        let on = label != "Off";
+        let hot = self.hover == Some(hit);
+        let bg = match (pending, on, hot) {
+            (true, _, _) => GOLD,
+            (_, true, _) => accent_color(),
+            (_, false, true) => rgb(0x39434b),
+            _ => BOX,
+        };
+        let fg = if pending || on { INK } else { FG };
+        let state = if pending { "…" } else { label };
+        self.fill(r, bg, 11);
+        if mini {
+            let width = r.right - r.left;
+            self.text(rect(r.left, r.top + 3, width, 21), icon, ICON, fg, DT_CENTER);
+            self.text(rect(r.left, r.top + 24, width, 18), state, SMALL, fg, DT_CENTER);
+        } else {
+            self.text(rect(r.left + 5, r.top, 24, 36), icon, ICON, fg, DT_CENTER);
+            self.text(rect(r.left + 29, r.top, 72, 36), &format!("{name} {state}"), SMALL, fg, DT_CENTER);
+        }
+        self.zones.push((r, hit));
+    }
     fn slider(&mut self, r: RECT, hit: Hit, v: f64) {
         let y = (r.top + r.bottom) / 2;
         let width = r.right - r.left;
@@ -370,7 +397,14 @@ struct Session {
     updates: mpsc::Receiver<(Request, dialtone::Result<Listing>)>,
     worker: tokio::task::JoinHandle<()>,
 }
+// Acknowledging dispatch is not confirmation that the player changed mode.
+struct ModeChange {
+    target: bool,
+    sent: Instant,
+    queried: bool,
+}
 struct App {
+    modes: [Option<ModeChange>; 2],
     studio: studio::Studio,
     updater: dialtone::update::Updater,
     restart: Option<dialtone::update::Staged>,
@@ -419,6 +453,7 @@ thread_local! {static APP:RefCell<Option<App>>=const{RefCell::new(None)};}
 impl App {
     fn new(runtime: Runtime) -> Self {
         Self {
+            modes: Default::default(),
             studio: studio::Studio::new(),
             mini: false,
             pinned: false,
@@ -798,6 +833,29 @@ impl App {
             self.memory_at = Instant::now();
         }
         dirty |= self.studio_tick(window);
+        let mut refresh = false;
+        for (slot, actual) in self.modes.iter_mut().zip([self.now.shuffle, self.now.repeat.enabled()]) {
+            let Some(change) = slot else { continue };
+            if actual == change.target || !self.now.paired || self.now.status == "Disconnected" {
+                *slot = None;
+                dirty = true;
+            } else if change.sent.elapsed() >= Duration::from_secs(6) {
+                *slot = None;
+                dirty = true;
+                if self.error.is_empty() {
+                    self.error = "Mode change unconfirmed. Showing the last reported settings.".into();
+                }
+            } else if !change.queried && change.sent.elapsed() >= Duration::from_secs(1) {
+                change.queried = true;
+                refresh = true;
+            }
+        }
+        if refresh && self.studio.remote.is_none() && let Some(s) = &self.live
+            && let Err(e) = s.engine.control.refresh_state()
+        {
+            self.error = e.to_string();
+            dirty = true;
+        }
         if self.art_dirty || dirty {
             let mut urls = Vec::new();
             urls.extend(self.now.cover.iter().cloned());
@@ -839,6 +897,7 @@ impl App {
         let (w, h) = (self.width, self.height);
         let y = h - 110;
         let n = &self.now;
+        let shuffle = if n.shuffle { "On" } else { "Off" };
         let vol = self.fraction(Hit::Volume, self.volume.displayed(n.volume));
         let progress = self.fraction(Hit::Seek, n.elapsed() as f64 / n.duration.max(1) as f64);
         if only_bar {
@@ -929,11 +988,11 @@ impl App {
                 PALE,
                 DT_CENTER,
             );
+            p.mode(rect(10, 105, 40, 46), Hit::Shuffle, shuffle, self.modes[0].is_some(), true);
+            p.mode(rect(187, 105, 40, 46), Hit::Repeat, n.repeat.label(), self.modes[1].is_some(), true);
             for (x, hit, glyph, on) in [
-                (14, Hit::Shuffle, "\u{e8b1}", n.shuffle),
                 (55, Hit::Prev, "\u{e892}", false),
                 (149, Hit::Next, "\u{e893}", false),
-                (190, Hit::Repeat, "\u{e8ee}", n.repeat),
                 (
                     235,
                     Hit::Mute,
@@ -1679,24 +1738,12 @@ impl App {
             &n.name,
             false,
         );
-        let tw = (cx - 255).min(cx - (w / 6).min(240) - 162);
+        let tw = (cx - 310).min(cx - (w / 6).min(240) - 162);
         p.text(rect(96, y + 13, tw, 22), n.status, SMALL, accent_color(), 0);
         p.text(rect(96, y + 35, tw, 27), &n.name, BOLD, FG, 0);
         p.text(rect(96, y + 62, tw, 24), &n.by, SMALL, PALE, 0);
-        p.button(
-            rect(cx - 144, y + 14, 36, 36),
-            Hit::Shuffle,
-            "\u{e8b1}",
-            ICON,
-            n.shuffle,
-        );
-        p.button(
-            rect(cx + 108, y + 14, 36, 36),
-            Hit::Repeat,
-            "\u{e8ee}",
-            ICON,
-            n.repeat,
-        );
+        p.mode(rect(cx - 205, y + 14, 104, 36), Hit::Shuffle, shuffle, self.modes[0].is_some(), false);
+        p.mode(rect(cx + 101, y + 14, 104, 36), Hit::Repeat, n.repeat.label(), self.modes[1].is_some(), false);
         p.button(
             rect(cx - 94, y + 13, 39, 39),
             Hit::Prev,
@@ -2118,7 +2165,7 @@ impl App {
                             }
                         }
                         Hit::Shuffle => sp.shuffle(!self.now.shuffle)?,
-                        Hit::Repeat => sp.repeat(!self.now.repeat)?,
+                        Hit::Repeat => sp.repeat(!self.now.repeat.enabled())?,
                         Hit::Prev => sp.prev()?,
                         Hit::Next => sp.next()?,
                         Hit::Play
@@ -2157,8 +2204,23 @@ impl App {
     }
     fn click(&mut self, h: HWND, k: Hit, v: f64) {
         self.zones.clear();
-        if let Err(e) = self.action(h, k, v.clamp(0., 1.)) {
-            self.error = e.to_string()
+        let mode = match k {
+            Hit::Shuffle => Some((0, !self.now.shuffle)),
+            Hit::Repeat => Some((1, !self.now.repeat.enabled())),
+            _ => None,
+        };
+        if mode.is_some_and(|(i, _)| self.modes[i].is_some()) {
+            invalidate(h);
+            return;
+        }
+        match self.action(h, k, v.clamp(0., 1.)) {
+            Err(e) => self.error = e.to_string(),
+            Ok(()) => {
+                if let Some((i, target)) = mode {
+                    self.error.clear();
+                    self.modes[i] = Some(ModeChange { target, sent: Instant::now(), queried: false });
+                }
+            }
         }
         self.hover = None;
         invalidate(h);
@@ -2386,7 +2448,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: usize, lp: isize) -> isize
                     .ok()
                     .is_some_and(|v| v.as_ref().is_some_and(|a| a.mini))
             }) {
-                m.ptMinTrackSize = POINT { x: 420, y: 150 };
+                m.ptMinTrackSize = POINT { x: 420, y: 202 };
             } else {
                 m.ptMinTrackSize = POINT { x: 850, y: 590 };
             }

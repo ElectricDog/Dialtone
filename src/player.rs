@@ -17,6 +17,33 @@ use tokio::{
 };
 use tokio_tungstenite::{WebSocketStream, client_async, tungstenite::Message};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Repeat {
+    Off,
+    All,
+    One,
+}
+impl Repeat {
+    fn parse(value: &Value) -> Option<Self> {
+        match value.as_str()? {
+            "off" => Some(Self::Off),
+            "context" => Some(Self::All),
+            "track" => Some(Self::One),
+            _ => None,
+        }
+    }
+    pub fn enabled(self) -> bool {
+        self != Self::Off
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::All => "All",
+            Self::One => "One",
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Now {
     pub credits: Vec<crate::api::Detail>,
@@ -30,7 +57,7 @@ pub struct Now {
     pub quality: String,
     pub cover: Option<String>,
     pub shuffle: bool,
-    pub repeat: bool,
+    pub repeat: Repeat,
     pub duration: u32,
     pub volume: u16,
     pub status: &'static str,
@@ -54,7 +81,7 @@ impl Default for Now {
             quality: "Automatic".into(),
             cover: None,
             shuffle: false,
-            repeat: false,
+            repeat: Repeat::Off,
             duration: 0,
             volume: 0,
             status: "Pairing",
@@ -84,7 +111,7 @@ impl Now {
             volume: ((v["device"]["volume_percent"].as_u64().unwrap_or(0).min(100) * 65535) / 100)
                 as u16,
             shuffle: v["shuffle_state"] == true,
-            repeat: matches!(v["repeat_state"].as_str(), Some("context" | "track")),
+            repeat: Repeat::parse(&v["repeat_state"]).unwrap_or(Repeat::Off),
             position: v["progress_ms"].as_u64().unwrap_or_default() as u32,
             ..Default::default()
         };
@@ -158,8 +185,8 @@ impl Now {
         if let Some(v) = v["options"]["shuffle"].as_bool() {
             self.shuffle = v
         }
-        if let Some(v) = v["options"]["repeat"].as_str() {
-            self.repeat = v != "off"
+        if let Some(mode) = Repeat::parse(&v["options"]["repeat"]) {
+            self.repeat = mode
         }
         if let Some(vol) = v["volume"].as_u64() {
             self.volume = (vol.min(100) * 65535 / 100) as u16;
@@ -395,6 +422,9 @@ impl Control {
     pub fn add(&self, uri: &str) -> Result<()> {
         self.dispatch(json!({"type":"command","command":"add_to_queue","uri":uri}))
     }
+    pub fn refresh_state(&self) -> Result<()> {
+        self.dispatch(command("get_state"))
+    }
     pub fn shuffle(&self, enabled: bool) -> Result<()> {
         self.dispatch(json!({"type":"command","command":"set_shuffle","enabled":enabled}))
     }
@@ -544,6 +574,20 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn options_survive_partial_events_and_match_connect() -> Result<()> {
+        let mut n = Now::default();
+        for (raw, label, enabled) in [("context", "All", true), ("track", "One", true), ("off", "Off", false)] {
+            n.apply(&json!({"type":"options_changed","options":{"shuffle":enabled,"repeat":raw}}));
+            n.apply(&json!({"type":"position_sync","position":{"position_ms":700}}));
+            let remote = Now::web(&json!({"device":{"id":"a"},"shuffle_state":enabled,"repeat_state":raw}), "a")?;
+            assert_eq!(n.repeat.label(), label);
+            assert_eq!(n.repeat.enabled(), enabled);
+            assert_eq!(n.shuffle, enabled);
+            assert_eq!((remote.repeat, remote.shuffle), (n.repeat, n.shuffle));
+        }
+        Ok(())
+    }
+    #[test]
     fn activation_and_volume_events() {
         let mut n = Now::default();
         n.apply(&json!({"type":"auth_state","logged_in":true,"is_active":false}));
@@ -593,7 +637,7 @@ mod tests {
  json!({"type":"playback_state","item":item,"volume":20,"status":"paused","position":{"position_ms":3000,"speed":0}})]{
  ws.send(Message::text(frame.to_string())).await?;
  }
- for expected in [command("activate"),json!({"type":"command","command":"play","uri":"spotify:track:fixture"}),json!({"type":"command","command":"seek","position_ms":10000}),json!({"type":"command","command":"set_volume","volume":50}),command("skip_next"),command("skip_prev"),json!({"type":"command","command":"add_to_queue","uri":"spotify:track:fixture"}),json!({"type":"command","command":"set_shuffle","enabled":true}),json!({"type":"command","command":"set_repeat_track","enabled":false}),json!({"type":"command","command":"set_repeat_context","enabled":true})]{
+ for expected in [command("activate"),json!({"type":"command","command":"play","uri":"spotify:track:fixture"}),json!({"type":"command","command":"seek","position_ms":10000}),json!({"type":"command","command":"set_volume","volume":50}),command("skip_next"),command("skip_prev"),json!({"type":"command","command":"add_to_queue","uri":"spotify:track:fixture"}),json!({"type":"command","command":"set_shuffle","enabled":true}),json!({"type":"command","command":"set_repeat_track","enabled":false}),json!({"type":"command","command":"set_repeat_context","enabled":true}),command("get_state")]{
  let frame=ws.next().await.ok_or_else(||anyhow::anyhow!("missing command"))??;
  assert_eq!(serde_json::from_slice::<Value>(&frame.into_data())?,expected);
  }
@@ -608,7 +652,7 @@ mod tests {
  e.control.set_position_ms(10000)?;
  e.control.set_volume(32768)?;
  e.control.next()?;
- e.control.prev()?; e.control.add("spotify:track:fixture")?;e.control.shuffle(true)?;e.control.repeat(true)?;
+ e.control.prev()?; e.control.add("spotify:track:fixture")?;e.control.shuffle(true)?;e.control.repeat(true)?;e.control.refresh_state()?;
  server.await??;
  e.close().await;
  Ok::<_,anyhow::Error>(())

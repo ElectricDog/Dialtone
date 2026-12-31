@@ -12,6 +12,10 @@ From 1.5.0 onward, choose **Check for updates** on the sign-in screen or in Sett
 
 The updater checks the public ElectricDog/Dialtone repository ID and stable release tag, downloads Dialtone.exe over HTTPS, and checks its size and GitHub-provided SHA-256 digest before installation. It requires no GitHub token or Spotify sign-in. The previous executable stays in the same folder with a backup name. If necessary, close Dialtone and restore the backup by renaming it Dialtone.exe. Updates do not replace Soloist or the documentation. Builds are unsigned. The digest checks download integrity and is not a publisher signature. Keep antivirus protection enabled.
 
+## Playback indicators in 1.6.1
+
+Both players show shuffle (Off or On) and repeat (Off, All or One). An amber ellipsis means the player has yet to confirm a change. The repeat button toggles collection repeat. One appears when another controller selects single-track repeat. Click it to turn repeat off.
+
 ## New in 1.6.0
 
 Approve the Spotify browser prompt once after upgrading. The new permissions cover playback control and editing playlists. Keep your existing Soloist installation.
