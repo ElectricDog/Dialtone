@@ -99,6 +99,13 @@ fn accent_color() -> u32 {
         .copied()
         .unwrap_or_else(|| dialtone::art::shade(TONE.get(), 0.76, 0.45, 0.85)))
 }
+/// Moves a colour toward another by a percentage. Channel order does not matter.
+fn mix(from: u32, to: u32, percent: u32) -> u32 {
+    [0, 8, 16].into_iter().fold(0, |sum, shift| {
+        let (a, b) = (from >> shift & 255, to >> shift & 255);
+        sum | (a * (100 - percent) + b * percent) / 100 << shift
+    })
+}
 fn wash(tone: u32) -> u32 {
     rgb(dialtone::art::shade(tone, 0.23, 0.2, 0.5))
 }
@@ -138,7 +145,8 @@ impl Fonts {
                 1,
                 0,
                 0,
-                5,
+                // ClearType leaves coloured edges on icons. Plain smoothing does not.
+                if symbol { 4 } else { 5 },
                 0,
                 if symbol {
                     icons
@@ -241,6 +249,7 @@ struct Paint<'a> {
     fonts: &'a Fonts,
     zones: &'a mut Vec<(RECT, Hit)>,
     hover: Option<Hit>,
+    pressed: Option<Hit>,
 }
 fn rect(x: i32, y: i32, w: i32, h: i32) -> RECT {
     RECT {
@@ -362,12 +371,24 @@ impl Paint<'_> {
             SelectObject(self.dc, old);
         }
     }
+    fn measure(&self, s: &str, font: usize) -> i32 {
+        let t = wide(s);
+        let mut size: SIZE = unsafe { zeroed() };
+        unsafe {
+            let old = SelectObject(self.dc, self.fonts.0[font]);
+            GetTextExtentPoint32W(self.dc, t.as_ptr(), t.len() as i32 - 1, &mut size);
+            SelectObject(self.dc, old);
+        }
+        size.cx
+    }
     fn button(&mut self, r: RECT, action: Hit, s: &str, font: usize, primary: bool) {
         let hot = self.hover == Some(action);
+        let down = self.pressed == Some(action);
         self.fill(
             r,
             match (primary, hot) {
-                (true, true) => FG,
+                (true, _) if down => mix(accent_color(), 0, 22),
+                (true, true) => mix(accent_color(), 0xffffff, 35),
                 (true, false) => accent_color(),
                 (false, true) => HOVER,
                 _ => BOX,
@@ -384,8 +405,10 @@ impl Paint<'_> {
     /// A quiet control: no box until the pointer is over it.
     fn ghost(&mut self, r: RECT, action: Hit, s: &str, font: usize, on: bool) {
         let hot = self.hover == Some(action);
-        if hot {
-            self.fill(r, HOVER, 8)
+        let down = self.pressed == Some(action);
+        if hot || down {
+            let round = if font == ICON { (r.bottom - r.top) / 2 } else { 8 };
+            self.fill(r, if down { mix(HOVER, 0xffffff, 14) } else { HOVER }, round)
         }
         let color = if on {
             accent_color()
@@ -427,13 +450,13 @@ impl Paint<'_> {
             // A dot as well as colour, so the state never depends on colour alone.
             if on {
                 let x = (r.left + r.right) / 2;
-                self.fill(rect(x - 2, r.bottom - 5, 5, 5), accent_color(), 3)
+                self.fill(rect(x - 2, r.bottom - 8, 5, 5), accent_color(), 3)
             }
         }
     }
-    fn heart(&mut self, r: RECT, saving: bool, liked: bool) {
+    fn heart(&mut self, r: RECT, liked: bool) {
         let glyph = if liked { "\u{eb52}" } else { "\u{eb51}" };
-        self.ghost(r, Hit::Favorite, if saving { "\u{e712}" } else { glyph }, ICON, liked);
+        self.ghost(r, Hit::Favorite, glyph, ICON, liked);
     }
     fn slider(&mut self, r: RECT, hit: Hit, v: f64) {
         let y = (r.top + r.bottom) / 2;
@@ -466,6 +489,7 @@ enum SignIn {
 
 #[derive(Default)]
 struct Modes {
+    play: crate::interactions::Toggle<bool>,
     shuffle: crate::interactions::Toggle<bool>,
     repeat: crate::interactions::Toggle<Repeat>,
 }
@@ -508,6 +532,13 @@ struct App {
     edit_brush: HBRUSH,
     zones: Vec<(RECT, Hit)>,
     hover: Option<Hit>,
+    pressed: Option<Hit>,
+    /// Only the player bar needs drawing again.
+    bar: bool,
+    /// When the moving timeline was last drawn.
+    beat: Instant,
+    /// Set by a click. Dialtone looks for replies more often for a moment.
+    awake: Option<Instant>,
     drag: Option<(Hit, RECT, f64)>,
     runtime: Runtime,
     joining: Option<tokio::sync::oneshot::Receiver<anyhow::Result<Option<(Engine, Api)>>>>,
@@ -561,6 +592,10 @@ impl App {
             edit_brush: unsafe { CreateSolidBrush(BOX) },
             zones: Vec::with_capacity(48),
             hover: None,
+            pressed: None,
+            bar: false,
+            beat: Instant::now(),
+            awake: None,
             drag: None,
             runtime,
             joining: None,
@@ -880,7 +915,7 @@ impl App {
         let result = if self.now.uri.is_empty() {
             s.engine.load(vec![uri], 0)
         } else {
-            s.engine.control.play_pause()
+            s.engine.control.set_playing(true)
         };
         if let Err(e) = result {
             self.error = e.to_string()
@@ -953,23 +988,27 @@ impl App {
                     self.art_dirty = true;
                     dirty = true;
                 }
-                if n.shuffle != self.now.shuffle
-                    || n.repeat != self.now.repeat
-                    || n.uri != self.now.uri
+                if n.uri != self.now.uri
                     || n.active != self.now.active
                     || n.paired != self.now.paired
                     || n.device != self.now.device
+                {
+                    dirty = true
+                }
+                if n.shuffle != self.now.shuffle
+                    || n.repeat != self.now.repeat
                     || n.quality != self.now.quality
                     || n.status != self.now.status
                     || n.volume != self.now.volume
                     || n.elapsed().abs_diff(self.now.elapsed()) > 400
                 {
-                    dirty = true
+                    self.bar = true
                 }
                 self.now = n;
             }
             if self.studio.remote.is_none() && s.engine.diagnostic.has_changed().unwrap_or(false) {
                 let report = s.engine.diagnostic.borrow_and_update();
+                let before = (self.report.clone(), self.error.clone());
                 self.report = report.summary();
                 if !self.report.is_empty() {
                     self.modes = Default::default();
@@ -979,7 +1018,8 @@ impl App {
                 if !self.report.is_empty() || self.error != studio::ALONE {
                     self.error = report.primary().into();
                 }
-                dirty = true;
+                // Most replies only say "accepted" and change nothing on screen.
+                dirty |= before != (self.report.clone(), self.error.clone());
             }
             while let Ok((req, result)) = s.updates.try_recv() {
                 if req != self.req {
@@ -1045,7 +1085,7 @@ impl App {
                 if uri != self.now.uri {
                     continue;
                 }
-                dirty = true;
+                self.bar = true;
                 match result {
                     Ok(value) => {
                         self.favorite = Some(value);
@@ -1053,7 +1093,9 @@ impl App {
                     }
                     Err(e) => {
                         if self.saving {
+                            self.favorite = self.favorite.map(|v| !v);
                             self.error = e.to_string();
+                            dirty = true;
                         }
                     }
                 }
@@ -1063,7 +1105,7 @@ impl App {
         if refresh_likes {
             self.fetch(View::Likes, self.req.offset);
         }
-        dirty |= self
+        self.bar |= self
             .volume
             .sync(self.now.volume, Instant::now(), !self.now.paired);
         if self.memory_at.elapsed() >= Duration::from_secs(5) {
@@ -1075,23 +1117,27 @@ impl App {
         dirty |= self.studio_tick(window);
         let mut refresh = false;
         if !self.now.paired || self.now.status == "Disconnected" {
-            dirty |= self.shuffled() != self.now.shuffle || self.repeating() != self.now.repeat;
+            self.bar = true;
             self.modes = Default::default();
         }
         let now = Instant::now();
         for state in [
+            self.modes
+                .play
+                .sync(matches!(self.now.status, "Playing" | "Buffering"), now),
             self.modes.shuffle.sync(self.now.shuffle, now),
             self.modes.repeat.sync(self.now.repeat, now),
         ] {
             use crate::interactions::Sync;
             match state {
                 Sync::Idle => {}
-                Sync::Confirmed => dirty = true,
+                // Already on screen since the click.
+                Sync::Confirmed => {}
                 Sync::Query => refresh = true,
                 Sync::Expired => {
                     dirty = true;
                     if self.error.is_empty() {
-                        self.error = "Spotify did not apply that shuffle or repeat change. Try again.".into();
+                        self.error = "Spotify did not apply that change. Try again.".into();
                     }
                 }
             }
@@ -1140,6 +1186,12 @@ impl App {
         }
         dirty | self.art.update()
     }
+    /// Buffering counts as playing, so the button does not flicker between songs.
+    fn playing(&self) -> bool {
+        self.modes
+            .play
+            .shown(matches!(self.now.status, "Playing" | "Buffering"))
+    }
     fn shuffled(&self) -> bool {
         self.modes.shuffle.shown(self.now.shuffle)
     }
@@ -1155,24 +1207,12 @@ impl App {
         let n = &self.now;
         let shuffle = self.shuffled();
         let repeat = self.repeating();
+        let playing = self.playing();
         let vol = self.fraction(Hit::Volume, self.volume.displayed(n.volume));
         let progress = self.fraction(Hit::Seek, n.elapsed() as f64 / n.duration.max(1) as f64);
         if only_bar {
-            self.zones.retain(|(_, hit)| {
-                !matches!(
-                    hit,
-                    Hit::Prev
-                        | Hit::Play
-                        | Hit::Next
-                        | Hit::Seek
-                        | Hit::Volume
-                        | Hit::Mute
-                        | Hit::Favorite
-                        | Hit::Output
-                        | Hit::Shuffle
-                        | Hit::Repeat
-                )
-            })
+            self.zones
+                .retain(|(_, hit)| !in_bar(*hit) && *hit != Hit::Output)
         } else {
             self.zones.clear()
         }
@@ -1184,6 +1224,7 @@ impl App {
             fonts: &self.fonts,
             zones: &mut self.zones,
             hover: self.hover,
+            pressed: self.pressed,
         };
         if self.mini {
             p.zones.clear();
@@ -1212,7 +1253,7 @@ impl App {
             p.ghost(rect(w - 128, 12, 38, 30), Hit::Pin, "\u{e718}", ICON, self.pinned);
             p.ghost(rect(w - 88, 12, 38, 30), Hit::Tray, "\u{e70d}", ICON, false);
             p.ghost(rect(w - 48, 12, 38, 30), Hit::Mini, "\u{e740}", ICON, false);
-            p.heart(rect(w - 48, 46, 38, 30), self.saving, self.favorite == Some(true));
+            p.heart(rect(w - 48, 46, 38, 30), self.favorite == Some(true));
             p.text(
                 rect(9, 82, 51, 22),
                 &clock((progress * n.duration as f64) as u32),
@@ -1228,7 +1269,7 @@ impl App {
             p.button(
                 rect(103, 110, 46, 46),
                 Hit::Play,
-                if n.status == "Playing" { "\u{e769}" } else { "\u{e768}" },
+                if playing { "\u{e769}" } else { "\u{e768}" },
                 ICON,
                 true,
             );
@@ -1920,11 +1961,9 @@ impl App {
             0,
         );
         if track {
-            p.heart(
-                rect(cx - 168, y + 16, 38, 38),
-                self.saving,
-                self.favorite == Some(true),
-            );
+            let by = if steady { &n.by } else { n.status };
+            let used = p.measure(&n.name, BOLD).max(p.measure(by, SMALL)).min(tw);
+            p.heart(rect(118 + used, y + 26, 36, 36), self.favorite == Some(true));
         }
         p.modes(
             rect(cx - 122, y + 16, 38, 38),
@@ -1937,7 +1976,7 @@ impl App {
         p.button(
             rect(cx - 23, y + 12, 46, 46),
             Hit::Play,
-            if n.status == "Playing" { "\u{e769}" } else { "\u{e768}" },
+            if playing { "\u{e769}" } else { "\u{e768}" },
             ICON,
             true,
         );
@@ -2352,7 +2391,9 @@ impl App {
                             if self.now.uri == self.rows.rows[i].uri
                                 && matches!(self.now.status, "Playing" | "Paused")
                             {
-                                sp.play_pause()?
+                                let on = !self.playing();
+                                sp.set_playing(on)?;
+                                self.modes.play.set(on, Instant::now())
                             } else {
                                 self.report.clear();
                                 self.error.clear();
@@ -2375,7 +2416,7 @@ impl App {
                         {
                             return self.action(hwnd, Hit::Row(self.selection), 0.);
                         }
-                        Hit::Play => sp.play_pause()?,
+                        Hit::Play => sp.set_playing(!self.playing())?,
                         Hit::Seek if self.now.duration > 0 => sp.set_position_ms(
                             (v * self.now.duration.saturating_sub(1) as f64) as u32,
                         )?,
@@ -2394,6 +2435,7 @@ impl App {
                                 ))
                                 .map_err(|_| anyhow::anyhow!("Library busy. Try again."))?;
                             self.saving = true;
+                            self.favorite = Some(!self.favorite.unwrap_or(false));
                         }
                         _ => {}
                     }
@@ -2402,8 +2444,43 @@ impl App {
         }
         Ok(())
     }
+    /// Redraws the player bar alone, or the whole window where the bar is the window.
+    fn redraw_bar(&self, h: HWND) {
+        if self.mini || self.info || self.live.is_none() {
+            invalidate(h)
+        } else {
+            unsafe {
+                InvalidateRect(h, &rect(0, self.height - 110, self.width, 110), 0);
+            }
+        }
+    }
+    /// Redraws just the controls whose highlight changed.
+    fn redraw_hits(&self, h: HWND, hits: [Option<Hit>; 2]) {
+        for (r, hit) in &self.zones {
+            if hits.contains(&Some(*hit)) {
+                let pad = 3;
+                let r = RECT {
+                    left: r.left - pad,
+                    top: r.top - pad,
+                    right: r.right + pad,
+                    bottom: r.bottom + pad,
+                };
+                unsafe {
+                    InvalidateRect(h, &r, 0);
+                }
+            }
+        }
+    }
     fn click(&mut self, h: HWND, k: Hit, v: f64) {
-        self.zones.clear();
+        self.awake = Some(Instant::now());
+        unsafe {
+            SetTimer(h, 1, 30, None);
+        }
+        let before = (self.error.clone(), self.selection);
+        let bar = in_bar(k);
+        if !bar {
+            self.zones.clear();
+        }
         if k == Hit::Play && self.recovery.down && self.studio.remote.is_none() {
             if self.recovery.task.is_none() {
                 self.recovery.wait.retry_now(Instant::now());
@@ -2420,10 +2497,11 @@ impl App {
             self.recovery.resume = None;
             self.recovery.seek = None;
         }
-        let (shuffle, repeat) = (!self.shuffled(), self.repeating().next());
+        let (play, shuffle, repeat) = (!self.playing(), !self.shuffled(), self.repeating().next());
         match self.action(h, k, v.clamp(0., 1.)) {
             Err(e) => self.error = e.to_string(),
             Ok(()) => match k {
+                Hit::Play => self.modes.play.set(play, Instant::now()),
                 Hit::Shuffle => {
                     self.error.clear();
                     self.modes.shuffle.set(shuffle, Instant::now())
@@ -2435,8 +2513,15 @@ impl App {
                 _ => {}
             },
         }
-        self.hover = None;
-        invalidate(h);
+        if bar && before == (self.error.clone(), self.selection) {
+            // Keep the highlight under the pointer, or the button seems to blink.
+            self.redraw_bar(h);
+        } else {
+            if !bar {
+                self.hover = None;
+            }
+            invalidate(h);
+        }
     }
     fn hit(&self, x: i32, y: i32) -> Option<(RECT, Hit)> {
         self.zones
@@ -2549,6 +2634,21 @@ fn logo(p: &Paint<'_>, x: i32, y: i32) {
         }
     }
     p.text(rect(x + 45, y, 120, 34), "DIALTONE", BOLD, FG, 0);
+}
+/// Playback controls. Using one changes nothing outside the player bar.
+fn in_bar(hit: Hit) -> bool {
+    matches!(
+        hit,
+        Hit::Prev
+            | Hit::Play
+            | Hit::Next
+            | Hit::Seek
+            | Hit::Volume
+            | Hit::Mute
+            | Hit::Favorite
+            | Hit::Shuffle
+            | Hit::Repeat
+    )
 }
 fn invalidate(h: HWND) {
     unsafe {
@@ -2718,18 +2818,23 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: usize, lp: isize) -> isize
                 WM_PAINT => app.paint(h),
                 WM_TIMER => {
                     let full = app.tick(h);
-                    if IsIconic(h) == 0 && IsWindowVisible(h) != 0 {
-                        if full
-                            || app.studio.panel == Panel::Lyrics
-                            || (app.mini && app.now.status == "Playing")
-                        {
+                    let shown = IsWindowVisible(h) != 0;
+                    if app.awake.is_some_and(|t| t.elapsed() >= Duration::from_secs(3)) {
+                        app.awake = None;
+                        SetTimer(h, 1, if shown { 250 } else { 1000 }, None);
+                    }
+                    let bar = std::mem::take(&mut app.bar);
+                    // The timeline moves four times a second, however often replies are checked.
+                    let beat = app.beat.elapsed() >= Duration::from_millis(240);
+                    if beat {
+                        app.beat = Instant::now()
+                    }
+                    if IsIconic(h) == 0 && shown {
+                        let moving = beat && app.now.status == "Playing" && !app.info;
+                        if full || app.studio.panel == Panel::Lyrics && (bar || beat) {
                             invalidate(h)
-                        } else if app.now.status == "Playing" && !app.info {
-                            if app.mini {
-                                invalidate(h)
-                            } else {
-                                InvalidateRect(h, &rect(0, app.height - 110, app.width, 110), 0);
-                            }
+                        } else if bar || moving {
+                            app.redraw_bar(h)
                         }
                     }
                 }
@@ -2766,15 +2871,19 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: usize, lp: isize) -> isize
                         if hit.is_some() {
                             SetCursor(LoadCursorW(null_mut(), IDC_HAND));
                         }
+                        if wp & 1 == 0 && app.pressed.take().is_some() {
+                            app.redraw_bar(h)
+                        }
                         if hit != app.hover {
+                            app.redraw_hits(h, [app.hover, hit]);
                             app.hover = hit;
-                            invalidate(h)
                         }
                     }
                 }
                 WM_LBUTTONDOWN => {
                     SetFocus(h);
                     if let Some((r, hit)) = app.hit(x, y) {
+                        app.pressed = Some(hit).filter(|k| in_bar(*k));
                         if let Hit::Row(i) = hit
                             && app.req.view == View::Queue
                         {
@@ -2809,6 +2918,9 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: usize, lp: isize) -> isize
                     }
                 }
                 WM_LBUTTONUP => {
+                    if app.pressed.take().is_some() {
+                        app.redraw_bar(h)
+                    }
                     if let Some((hit, r, _)) = app.drag.take() {
                         ReleaseCapture();
                         app.click(h, hit, fraction(r, x))

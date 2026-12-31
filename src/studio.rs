@@ -430,6 +430,7 @@ impl App {
         }
         if self.now.active
             && self.now.status == "Playing"
+            && self.playing()
             && self.studio.skipped.is_empty()
             && self.studio.muted(&self.now.credits)
         {
@@ -690,7 +691,7 @@ impl App {
                     return Ok(false);
                 };
                 let path = match hit {
-                    Hit::Play => if self.now.status == "Playing" {
+                    Hit::Play => if self.playing() {
                         "pause"
                     } else {
                         "play"

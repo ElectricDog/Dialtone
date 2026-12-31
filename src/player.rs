@@ -502,12 +502,8 @@ impl Control {
     pub fn activate(&self) -> Result<()> {
         self.dispatch(command("activate"))
     }
-    pub fn play_pause(&self) -> Result<()> {
-        self.dispatch(command(if self.now.borrow().status == "Playing" {
-            "pause"
-        } else {
-            "play"
-        }))
+    pub fn set_playing(&self, on: bool) -> Result<()> {
+        self.dispatch(command(if on { "play" } else { "pause" }))
     }
     pub fn next(&self) -> Result<()> {
         self.dispatch(command("skip_next"))
