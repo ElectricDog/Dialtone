@@ -2,6 +2,10 @@
 // New pages supersede pending work. Pixel buffers never touch disk.
 use std::{collections::VecDeque, time::Duration};
 use tokio::sync::{mpsc, watch};
+/// The most covers one screen can ask for. Only very wide windows get close.
+pub const MOST: usize = 52;
+/// Covers kept for going back and forth when the screen itself needs fewer.
+const KEEP: usize = 32;
 pub struct Tile {
     pub w: i32,
     pub h: i32,
@@ -59,6 +63,7 @@ pub fn shade(color: u32, light: f32, floor: f32, ceiling: f32) -> u32 {
 type Cached = (String, Option<Tile>);
 pub struct Art {
     cache: VecDeque<Cached>,
+    limit: usize,
     tx: watch::Sender<Vec<String>>,
     rx: mpsc::Receiver<Cached>,
 }
@@ -84,7 +89,11 @@ fn decode(bytes: Vec<u8>) -> Option<Tile> {
     limits.max_image_height = Some(2048);
     limits.max_alloc = Some(24 * 1024 * 1024);
     r.limits(limits);
-    let im = r.decode().ok()?.thumbnail(160, 160).into_rgba8();
+    let im = r.decode().ok()?;
+    // Some playlist covers are wide or tall. Keep their middle so every cover is square.
+    let side = im.width().min(im.height());
+    let (x, y) = ((im.width() - side) / 2, (im.height() - side) / 2);
+    let im = im.crop_imm(x, y, side, side).thumbnail(160, 160).into_rgba8();
     let (w, h) = im.dimensions();
     let mut pixels = im.into_raw();
     for pix in pixels.chunks_exact_mut(4) {
@@ -143,11 +152,14 @@ impl Art {
             tx,
             rx,
             cache: VecDeque::new(),
+            limit: KEEP,
         }
     }
     pub fn request(&mut self, urls: Vec<String>) {
         let mut missing = Vec::new();
-        for url in urls.into_iter().take(26) {
+        // Room for this screen, and no more than usual once it is gone.
+        self.limit = (urls.len().min(MOST) + 6).max(KEEP);
+        for url in urls.into_iter().take(MOST) {
             if let Some(i) = self.cache.iter().position(|e| e.0 == url) {
                 if let Some(entry) = self.cache.remove(i) {
                     self.cache.push_back(entry)
@@ -155,6 +167,9 @@ impl Art {
             } else if !missing.contains(&url) {
                 missing.push(url)
             }
+        }
+        while self.cache.len() > self.limit {
+            self.cache.pop_front();
         }
         self.tx.send_if_modified(|prior| {
             if *prior == missing {
@@ -173,7 +188,7 @@ impl Art {
         let mut dirty = false;
         while let Ok(entry) = self.rx.try_recv() {
             self.cache.retain(|e| e.0 != entry.0);
-            if self.cache.len() >= 32 {
+            if self.cache.len() >= self.limit {
                 self.cache.pop_front();
             }
             self.cache.push_back(entry);

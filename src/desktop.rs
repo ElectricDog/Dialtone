@@ -1110,11 +1110,11 @@ impl App {
             let mut urls = Vec::new();
             urls.extend(self.now.cover.iter().cloned());
             if !self.mini && self.req.view == View::Home {
-                let (_, _, count) = crate::interactions::home_layout(self.width, self.height);
+                let count = crate::interactions::home_layout(self.width, self.height).count;
                 let mut first = 0;
                 for (i, last) in self.rows.sections.into_iter().enumerate() {
                     let span =
-                        crate::interactions::shelf(first, last, count as usize, self.shelves[i]);
+                        crate::interactions::shelf(first, last, count, self.shelves[i]);
                     urls.extend(
                         self.rows.rows[span]
                             .iter()
@@ -1427,8 +1427,13 @@ impl App {
                 false,
             );
             if *view == View::Home {
-                let (height, compact, count) = crate::interactions::home_layout(w, h);
-                let step = (end - start + 20) / count;
+                let crate::interactions::Shelves {
+                    height,
+                    compact,
+                    count,
+                    step,
+                    art: size,
+                } = crate::interactions::home_layout(w, h);
                 let mut first = 0;
                 for (row, (label, action)) in [
                     ("Albums in rotation", Hit::Collection(1)),
@@ -1456,7 +1461,7 @@ impl App {
                         );
                     }
                     let range =
-                        crate::interactions::shelf(first, last, count as usize, self.shelves[row]);
+                        crate::interactions::shelf(first, last, count, self.shelves[row]);
                     self.shelves[row] = range.start - first;
                     if range.start > first {
                         p.ghost(
@@ -1482,11 +1487,6 @@ impl App {
                         };
                         let x = start + step * j as i32;
                         let w = step - 20;
-                        let size = if compact {
-                            (height - 43).min(72)
-                        } else {
-                            (height - 92).min(w).min(176)
-                        };
                         let artist = item.uri.starts_with("spotify:artist:");
                         let card = rect(x - 7, t + 30, w + 14, height - 32);
                         let hot = p.hover == Some(Hit::Row(i));
@@ -1738,13 +1738,13 @@ impl App {
                     let active = n.uri == item.uri;
                     let image = self.art.get(item.cover());
                     if view.grid() {
-                        let cw = (end - start + 20) / geo.cols as i32;
+                        let cw = geo.step;
                         let x = start + cw * (j % geo.cols) as i32;
                         let r = rect(x - 7, t - 4, cw - 6, geo.pitch - 6);
                         if hot {
                             p.fill(r, BOX, 10)
                         }
-                        let size = (geo.pitch - 64).min(cw - 20).min(176);
+                        let size = geo.art;
                         let artist = item.uri.starts_with("spotify:artist:");
                         p.artwork(rect(x, t + 3, size, size), image, &item.name, artist);
                         p.text(rect(x, t + size + 8, cw - 20, 22), &item.name, BOLD, FG, 0);

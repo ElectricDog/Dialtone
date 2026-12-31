@@ -2,27 +2,44 @@
 pub fn ratio(start: i32, length: i32, x: i32) -> f64 {
     ((x - start) as f64 / length.max(1) as f64).clamp(0., 1.)
 }
+/// Space between covers. It stays the same at every window size.
+const GAP: i32 = 20;
+/// Fits as many covers as the width allows. Returns the columns, their spacing and the cover size.
+/// Covers shrink a little to fill the row. They never spread apart.
+fn covers(width: i32, largest: i32, most: i32) -> (i32, i32, i32) {
+    let full = largest + GAP;
+    let cols = ((width + GAP + full - 1) / full).clamp(1, most);
+    let step = ((width + GAP) / cols).min(full);
+    (cols, step, step - GAP)
+}
 pub struct Layout {
     pub cols: usize,
+    pub step: i32,
+    pub art: i32,
     pub pitch: i32,
     pub lines: usize,
 }
 pub fn layout(w: i32, h: i32, grid: bool) -> Layout {
     let available = (h - 350).max(160);
-    let cols = if grid {
-        ((w - 232) / 160).clamp(3, 7) as usize
-    } else {
-        1
-    };
-    let lines = (available / if grid { 188 } else { 56 }).max(1);
+    if !grid {
+        return Layout {
+            cols: 1,
+            step: 0,
+            art: 42,
+            pitch: 56,
+            lines: (available / 56).max(1) as usize,
+        };
+    }
+    let guess = ((available + 40) / 240).max(1);
+    let largest = (available / guess - 64).clamp(80, 176);
+    let (cols, step, art) = covers(w - 244, largest, 20);
+    let pitch = art + 64;
     Layout {
-        cols,
-        pitch: if grid {
-            (available / lines).min(235)
-        } else {
-            56
-        },
-        lines: lines as usize,
+        cols: cols as usize,
+        step,
+        art,
+        pitch,
+        lines: (available / pitch).max(1) as usize,
     }
 }
 impl Layout {
@@ -294,24 +311,55 @@ fn share_only_catalog_links() {
     }
 }
 
-pub fn home_layout(w: i32, h: i32) -> (i32, bool, i32) {
+pub struct Shelves {
+    pub height: i32,
+    /// Covers sit beside their titles in short windows.
+    pub compact: bool,
+    pub count: usize,
+    pub step: i32,
+    pub art: i32,
+}
+pub fn home_layout(w: i32, h: i32) -> Shelves {
     let height = ((h - 216) / 3).clamp(85, 265);
     let compact = height < 157;
-    let count = if compact {
-        ((w - 244) / 200).clamp(2, 5)
+    let (count, step, art) = if compact {
+        let count = ((w - 224) / 220).clamp(2, 12);
+        (count, (w - 224) / count, (height - 43).min(72))
     } else {
-        ((w - 244) / (height - 92 + 32)).clamp(3, 8)
+        covers(w - 244, (height - 92).min(176), 16)
     };
-    (height, compact, count)
+    Shelves {
+        height,
+        compact,
+        count: count as usize,
+        step,
+        art,
+    }
+}
+#[test]
+fn covers_stay_close() {
+    for w in (834..5200).step_by(37) {
+        for h in [550, 760, 1000, 1370, 2100] {
+            let g = layout(w, h, true);
+            assert_eq!(g.step - g.art, GAP);
+            assert!(g.art >= 80 && g.art <= 176);
+            assert!(g.step * g.cols as i32 <= w - 224);
+            let s = home_layout(w, h);
+            assert!(s.compact || s.step - s.art == GAP);
+            assert!(s.step * s.count as i32 <= w - 224);
+        }
+    }
+    // A maximised 2560 wide window used to stop at seven.
+    assert_eq!(layout(2560, 1370, true).cols, 12);
 }
 #[test]
 fn home_artwork_fits_cache() {
     for (w, h) in [(834, 550), (1080, 760), (2560, 1440)] {
-        let (height, _, count) = home_layout(w, h);
-        assert!(count * 3 + 1 <= 26);
-        assert!(height * 3 + 216 <= h);
-        let span = shelf(20, 40, count as usize, 19);
+        let s = home_layout(w, h);
+        assert!(s.count * 3 + 1 <= dialtone::art::MOST);
+        assert!(s.height * 3 + 216 <= h);
+        let span = shelf(20, 40, s.count, 19);
         assert_eq!(span.end, 40);
-        assert_eq!(span.len(), count as usize);
+        assert_eq!(span.len(), s.count);
     }
 }
