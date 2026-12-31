@@ -214,7 +214,7 @@ impl Tokens {
             .refresh_token
             .or_else(|| old.map(|t| t.refresh_token.clone()))
             .filter(|s| !s.is_empty())
-            .ok_or(Error::Message("Missing refresh token. Use --login"))?;
+            .ok_or(Error::Message("Missing refresh token. Choose Sign in again."))?;
         let expires = now
             .checked_add(Duration::from_secs(g.expires_in))
             .ok_or(Error::Message("Invalid token lifetime"))?;
@@ -264,34 +264,49 @@ impl Auth {
         gate: &mut Transport,
         force: bool,
     ) -> Result<Self> {
-        Self::login_as(cfg, client, gate, force, WEB, &cfg.client_id).await
+        if !force && let Some(auth) = Self::restore(cfg, client, gate).await? {
+            return Ok(auth);
+        }
+        Self::interactive(cfg, client, gate).await
     }
-    async fn login_as(
+    fn new(cfg: &Config) -> Self {
+        Self {
+            // This identifies the permission set, not the app release.
+            key: format!("studio-16-{}", cfg.client_id),
+            token_url: "https://accounts.spotify.com/api/token".into(),
+            id: cfg.client_id.clone(),
+            persist: !cfg.ephemeral,
+            tokens: None,
+        }
+    }
+
+    // Startup never initiates browser authorization or overwrites a saved login on a network error.
+    async fn resume(mut self, client: &Client, gate: &mut Transport) -> Result<Option<Self>> {
+        if !self.persist {
+            return Ok(None);
+        }
+        let Some(refresh) = vault(self.key.clone(), Store::Read).await? else {
+            return Ok(None);
+        };
+        self.tokens = Some(Tokens::new(String::new(), Instant::now(), refresh));
+        match self.access(client, gate, false).await {
+            Ok(_) => Ok(Some(self)),
+            Err(Error::Revoked) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub(crate) async fn restore(
         cfg: &Config,
         client: &Client,
         gate: &mut Transport,
-        force: bool,
-        flow: Flow,
-        id: &str,
-    ) -> Result<Self> {
-        let mut auth = Self {
-            key: format!("studio-16-{}", cfg.client_id),
-            token_url: "https://accounts.spotify.com/api/token".into(),
-            id: id.to_owned(),
-            persist: !cfg.ephemeral,
-            tokens: None,
-        };
-        if auth.persist
-            && !force
-            && let Some(refresh) = vault(auth.key.clone(), Store::Read).await?
-        {
-            auth.tokens = Some(Tokens::new(String::new(), Instant::now(), refresh));
-            match auth.access(client, gate, false).await {
-                Ok(_) => return Ok(auth),
-                Err(Error::Revoked) => {}
-                Err(e) => return Err(e),
-            }
-        }
+    ) -> Result<Option<Self>> {
+        Self::new(cfg).resume(client, gate).await
+    }
+
+    async fn interactive(cfg: &Config, client: &Client, gate: &mut Transport) -> Result<Self> {
+        let mut auth = Self::new(cfg);
+        let flow = WEB;
         let (code, verifier) = authorize(&auth.id, flow).await?;
         auth.exchange(
             client,
@@ -415,6 +430,65 @@ mod tests {
         assert!(
             matches!(callback(WEB,"GET /callback?state=a&code=x%2By HTTP/1.1","a"),Some(Ok(v)) if v=="x+y")
         );
+    }
+
+    #[tokio::test]
+    async fn memory_only_launch_never_prompts() -> Result<()> {
+        let cfg = Config { client_id: "fixture".into(), ephemeral: true };
+        let mut gate = Transport::default();
+        assert!(Auth::restore(&cfg, &Client::new(), &mut gate).await?.is_none());
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_restart_rotates_then_clears_revoked_login() -> anyhow::Result<()> {
+        let cfg = Config { client_id: format!("test-{}", nonce()?), ephemeral: false };
+        let key = Auth::new(&cfg).key;
+        let client = Client::builder().no_proxy().timeout(Duration::from_secs(4)).build()?;
+        let mut gate = Transport::default();
+        assert!(Auth::restore(&cfg, &client, &mut gate).await?.is_none());
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let endpoint = format!("http://{}/token", listener.local_addr()?);
+        let mock = tokio::spawn(async move {
+            for (status, body) in [
+                ("200 OK", r#"{"access_token":"fresh","expires_in":3600,"refresh_token":"rotated"}"#),
+                ("400 Bad Request", r#"{"error":"invalid_grant"}"#),
+            ] {
+                use tokio::io::{AsyncBufReadExt, BufReader};
+                let (socket, _) = listener.accept().await?;
+                let mut socket = BufReader::new(socket);
+                let mut len = 0;
+                loop {
+                    let mut line = String::new();
+                    assert!(socket.read_line(&mut line).await? > 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(value) = line.to_lowercase().strip_prefix("content-length: ") {
+                        len = value.trim().parse::<usize>()?;
+                    }
+                }
+                let mut data = vec![0; len];
+                socket.read_exact(&mut data).await?;
+                let expected = if status == "200 OK" { "fixture" } else { "rotated" };
+                assert!(url::form_urlencoded::parse(&data)
+                    .any(|(k, v)| k == "refresh_token" && v == expected));
+                socket.get_mut().write_all(format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        });
+        vault(key.clone(), Store::Write("fixture".into())).await?;
+        let mut first = Auth::new(&cfg);
+        first.token_url = endpoint.clone();
+        assert!(first.resume(&client, &mut gate).await?.is_some());
+        assert_eq!(vault(key.clone(), Store::Read).await?.as_deref(), Some("rotated"));
+        let mut second = Auth::new(&cfg);
+        second.token_url = endpoint;
+        assert!(second.resume(&client, &mut gate).await?.is_none());
+        assert!(vault(key, Store::Read).await?.is_none());
+        mock.await??;
+        Ok(())
     }
 
     #[tokio::test]

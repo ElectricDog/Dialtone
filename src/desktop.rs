@@ -166,6 +166,7 @@ enum Hit {
     Theme(usize),
     Shelf(usize, bool),
     AutoOutput,
+    AutoLogin,
     Output,
     Mute,
     Favorite,
@@ -403,7 +404,17 @@ struct ModeChange {
     sent: Instant,
     queried: bool,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SignIn {
+    Restore,
+    Connect,
+    Switch,
+}
+
 struct App {
+    auto_login: bool,
+    memory_only: bool,
+    restoring: bool,
     modes: [Option<ModeChange>; 2],
     studio: studio::Studio,
     updater: dialtone::update::Updater,
@@ -424,7 +435,7 @@ struct App {
     hover: Option<Hit>,
     drag: Option<(Hit, RECT, f64)>,
     runtime: Runtime,
-    joining: Option<tokio::sync::oneshot::Receiver<anyhow::Result<(Engine, Api)>>>,
+    joining: Option<tokio::sync::oneshot::Receiver<anyhow::Result<Option<(Engine, Api)>>>>,
     live: Option<Session>,
     req: Request,
     rows: Listing,
@@ -484,6 +495,9 @@ impl App {
             audio: path()
                 .map(|p| dialtone::config::Audio::read(&p.with_file_name("audio.json")))
                 .unwrap_or_default(),
+            restoring: false,
+            memory_only: std::env::var("DIALTONE_MEMORY").as_deref() == Ok("1"),
+            auto_login: !path().is_some_and(|p| p.with_file_name("manual-login").exists()),
             auto_output: path().is_some_and(|p| p.with_file_name("auto-output").exists()),
             activated_once: false,
             checked: String::new(),
@@ -561,15 +575,22 @@ impl App {
             );
         }
     }
-    fn start(&mut self, window: HWND, force: bool) -> anyhow::Result<()> {
+    fn start(&mut self, window: HWND, mode: SignIn) -> anyhow::Result<()> {
         if self.joining.is_some() {
             return Ok(());
         }
         let id = self.input();
         if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            if mode == SignIn::Restore {
+                return Ok(());
+            }
             anyhow::bail!("Paste the 32-character Client ID from your Spotify app.")
         }
         let cfg = Config::from_id(id)?;
+        if mode == SignIn::Restore && cfg.ephemeral {
+            return Ok(());
+        }
+        self.restoring = mode == SignIn::Restore;
         let audio = self.audio;
         let key = unsafe {
             let mut buf = zeroize::Zeroizing::new(vec![0u16; 4098]);
@@ -584,16 +605,25 @@ impl App {
         self.layout(window);
         self.runtime.spawn(async move {
             let result = async {
-                dialtone::player::setup(key).await?;
-                let api = Api::login(&cfg, force).await?;
-                let engine = Engine::open(audio).await?;
-                if let Some(file) = path() {
-                    if let Some(dir) = file.parent() {
-                        let _ = std::fs::create_dir_all(dir);
+                let api = if mode == SignIn::Restore {
+                    let Some(saved) = Api::restore(&cfg).await? else {
+                        return Ok(None);
+                    };
+                    saved
+                } else {
+                    dialtone::player::setup(key).await?;
+                    let api = Api::login(&cfg, mode == SignIn::Switch).await?;
+                    // Remember the public ID even if the separate Soloist startup fails.
+                    if let Some(file) = path() {
+                        if let Some(dir) = file.parent() {
+                            let _ = std::fs::create_dir_all(dir);
+                        }
+                        let _ = std::fs::write(file, &cfg.client_id);
                     }
-                    let _ = std::fs::write(file, &cfg.client_id);
-                }
-                Ok((engine, api))
+                    api
+                };
+                let engine = Engine::open(audio).await?;
+                Ok(Some((engine, api)))
             }
             .await;
             let _ = tx.send(result);
@@ -665,8 +695,12 @@ impl App {
                 Err(_) => Err(anyhow::anyhow!("Sign-in stopped. Restart Dialtone.")),
             };
             self.joining = None;
+            self.restoring = false;
             match res {
-                Ok((engine, api)) => {
+                Ok(None) => {
+                    self.error = "No valid saved login. Choose Connect to sign in once.".into();
+                }
+                Ok(Some((engine, api))) => {
                     let (request, rx) = watch::channel(Request::default());
                     let (tx, updates) = mpsc::channel(1);
                     let (actions, requests) = mpsc::channel(8);
@@ -700,6 +734,9 @@ impl App {
                 Err(e) => self.error = e.to_string(),
             }
             self.layout(window);
+            if self.live.is_none() {
+                unsafe { SetFocus(self.edit); }
+            }
             dirty = true;
         }
         if let Some(s) = &mut self.live {
@@ -1048,7 +1085,7 @@ impl App {
                     0,
                 );
                 if self.joining.is_some() {
-                    p.text(rect(x,mid-85,425,165),"Connecting to Spotify…\n\nApprove library access in your browser if prompted. To pair Soloist, select Dialtone in Spotify’s device picker.",TEXT,accent_color(),DT_WORDBREAK);
+                    p.text(rect(x,mid-85,425,165),if self.restoring { "Restoring your saved Spotify session…" } else { "Connecting to Spotify…\n\nApprove library access in your browser if prompted. To pair Soloist, select Dialtone in Spotify’s device picker." },TEXT,accent_color(),DT_WORDBREAK);
                     p.button(
                         rect(x, mid + 126, 128, 40),
                         Hit::Exit,
@@ -1882,15 +1919,22 @@ impl App {
                 false,
             );
             p.button(
-                rect(x + 191, t + 139, 360, 32),
+                rect(x + 186, t + 139, 180, 32),
                 Hit::AutoOutput,
                 if self.auto_output {
-                    "Use Dialtone on startup   ·   On"
+                    "Local output at start   ·   On"
                 } else {
-                    "Use Dialtone on startup   ·   Off"
+                    "Local output at start   ·   Off"
                 },
                 SMALL,
                 self.auto_output,
+            );
+            p.button(
+                rect(x + 374, t + 139, 177, 32),
+                Hit::AutoLogin,
+                if self.memory_only { "Memory-only session" } else if self.auto_login { "Auto sign-in   ·   On" } else { "Auto sign-in   ·   Off" },
+                SMALL,
+                self.auto_login && !self.memory_only,
             );
             p.text(
                 rect(x + 24, t + 184, 530, 26),
@@ -2045,6 +2089,20 @@ impl App {
                 std::fs::write(file, serde_json::to_vec(&next)?)?;
                 self.audio = next;
             }
+            Hit::AutoLogin => {
+                anyhow::ensure!(!self.memory_only, "Unset DIALTONE_MEMORY and restart to save your login.");
+                let file = path()
+                    .ok_or_else(|| anyhow::anyhow!("Local settings folder unavailable"))?
+                    .with_file_name("manual-login");
+                if self.auto_login {
+                    std::fs::write(file, b"manual")?;
+                } else if let Err(e) = std::fs::remove_file(file)
+                    && e.kind() != std::io::ErrorKind::NotFound
+                {
+                    return Err(e.into());
+                }
+                self.auto_login = !self.auto_login;
+            }
             Hit::AutoOutput => {
                 let file = path()
                     .ok_or_else(|| anyhow::anyhow!("Local settings folder unavailable"))?
@@ -2060,9 +2118,9 @@ impl App {
             Hit::Mute => {
                 return self.action(hwnd, Hit::Volume, self.volume.toggle(self.now.volume));
             }
-            Hit::Start => self.start(hwnd, false)?,
+            Hit::Start => self.start(hwnd, SignIn::Connect)?,
             Hit::Dashboard => auth::open_browser("https://developer.spotify.com/dashboard")?,
-            Hit::Login => self.start(hwnd, true)?,
+            Hit::Login => self.start(hwnd, SignIn::Switch)?,
             Hit::Exit => unsafe {
                 PostMessageW(hwnd, WM_CLOSE, 0, 0);
             },
@@ -2716,10 +2774,19 @@ pub fn run() -> anyhow::Result<()> {
         SendMessageW(edit, WM_SETFONT, app.fonts.0[TEXT] as usize, 1);
         SendMessageW(edit, 0x00c5, 200, 0);
         app.layout(h);
+        // Shift or --setup bypasses restore for one launch, including after an update.
+        if app.auto_login
+            && GetAsyncKeyState(VK_SHIFT as i32) >= 0
+            && !std::env::args_os().any(|arg| arg == "--setup")
+            && let Err(e) = app.start(h, SignIn::Restore)
+        {
+            app.error = e.to_string();
+        }
+        let connecting = app.joining.is_some();
         APP.with(|c| c.replace(Some(app)));
         ShowWindow(h, SW_SHOW);
         SetTimer(h, 1, 250, None);
-        SetFocus(edit);
+        SetFocus(if connecting { h } else { edit });
         let mut msg: MSG = zeroed();
         loop {
             let status = GetMessageW(&mut msg, null_mut(), 0, 0);

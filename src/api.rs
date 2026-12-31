@@ -361,20 +361,35 @@ fn albums(tracks: &[Item]) -> Vec<Item> {
 }
 impl Api {
     pub async fn login(cfg: &Config, force: bool) -> Result<Self> {
-        let client = Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(15))
-            .build()?;
+        let client = Self::http_client()?;
         let mut gate = Transport::default();
         let auth = Auth::login(cfg, &client, &mut gate, force).await?;
-        Ok(Self {
+        Ok(Self::authenticated(client, gate, auth))
+    }
+
+    pub async fn restore(cfg: &Config) -> Result<Option<Self>> {
+        let client = Self::http_client()?;
+        let mut gate = Transport::default();
+        let auth = Auth::restore(cfg, &client, &mut gate).await?;
+        Ok(auth.map(|auth| Self::authenticated(client, gate, auth)))
+    }
+
+    fn http_client() -> Result<Client> {
+        Ok(Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(15))
+            .build()?)
+    }
+
+    fn authenticated(client: Client, gate: Transport, auth: Auth) -> Self {
+        Self {
             client,
             auth,
             gate,
             recent_page: None,
             rankings: Default::default(),
             portraits: Default::default(),
-        })
+        }
     }
     async fn get<T: DeserializeOwned>(&mut self, path: &str, q: &[(&str, &str)]) -> Result<T> {
         for force in [false, true] {

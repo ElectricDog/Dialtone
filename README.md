@@ -12,6 +12,12 @@ From 1.5.0 onward, choose **Check for updates** on the sign-in screen or in Sett
 
 The updater checks the public ElectricDog/Dialtone repository ID and stable release tag, downloads Dialtone.exe over HTTPS, and checks its size and GitHub-provided SHA-256 digest before installation. It requires no GitHub token or Spotify sign-in. The previous executable stays in the same folder with a backup name. If necessary, close Dialtone and restore the backup by renaming it Dialtone.exe. Updates do not replace Soloist or the documentation. Builds are unsigned. The digest checks download integrity and is not a publisher signature. Keep antivirus protection enabled.
 
+## Automatic sign-in in 1.6.2
+
+Dialtone now restores your existing login by default. If prompted, choose **Connect Spotify & Soloist** once. Leave the key field blank if Soloist already has it. On later launches Dialtone uses the saved client ID and the refresh token in Windows Credential Manager. If Spotify revokes access, choose Connect to authorize again. Temporary network errors leave the saved credential in place.
+
+Use **Settings → Auto sign-in** to turn automatic startup login off or on. Turning it off keeps the saved credential for manual Connect. To open setup once, hold Shift while launching or run `Dialtone.exe --setup`. Choose **Sign in again** to replace the saved login. Memory-only mode disables automatic sign-in. Soloist manages its own pairing and may still need to be selected in Spotify if its session expires.
+
 ## Playback indicators in 1.6.1
 
 Both players show shuffle (Off or On) and repeat (Off, All or One). An amber ellipsis means the player has yet to confirm a change. The repeat button toggles collection repeat. One appears when another controller selects single-track repeat. Click it to turn repeat off.
@@ -59,7 +65,7 @@ Normalization, starting volume and exclusive mode save in %LOCALAPPDATA%/Dialton
 
 ## Output and controls
 
-After pairing, press D and select Dialtone. To activate this computer each time the app starts, open Settings and turn on Use Dialtone on startup. This preference takes effect immediately and is saved locally. It can interrupt playback on another device. It changes the active Spotify Connect receiver. Windows still selects the physical speakers or headphones.
+After pairing, press D and select Dialtone. To activate this computer each time the app starts, open Settings and turn on Local output at start. This preference takes effect immediately and is saved locally. It can interrupt playback on another device. It changes the active Spotify Connect receiver. Windows still selects the physical speakers or headphones.
 
 Click the speaker or press M to mute and restore. After you release the volume slider, the chosen value stays visible until Soloist confirms it, an error arrives or three seconds pass. The heart saves or removes the playing song from Liked songs. Backspace goes back when the search box is unfocused.
 
