@@ -347,7 +347,7 @@ impl Paint<'_> {
         self.text(r, s, font, if primary { INK } else { FG }, DT_CENTER);
         self.zones.push((r, action));
     }
-    fn mode(&mut self, r: RECT, hit: Hit, label: &str, pending: bool, mini: bool) {
+    fn mode(&mut self, r: RECT, hit: Hit, label: &str, mini: bool) {
         let (icon, name) = if hit == Hit::Shuffle {
             ("\u{e8b1}", "Shuffle")
         } else {
@@ -355,22 +355,20 @@ impl Paint<'_> {
         };
         let on = label != "Off";
         let hot = self.hover == Some(hit);
-        let bg = match (pending, on, hot) {
-            (true, _, _) => GOLD,
-            (_, true, _) => accent_color(),
-            (_, false, true) => rgb(0x39434b),
+        let bg = match (on, hot) {
+            (true, _) => accent_color(),
+            (false, true) => rgb(0x39434b),
             _ => BOX,
         };
-        let fg = if pending || on { INK } else { FG };
-        let state = if pending { "…" } else { label };
+        let fg = if on { INK } else { FG };
         self.fill(r, bg, 11);
         if mini {
             let width = r.right - r.left;
             self.text(rect(r.left, r.top + 3, width, 21), icon, ICON, fg, DT_CENTER);
-            self.text(rect(r.left, r.top + 24, width, 18), state, SMALL, fg, DT_CENTER);
+            self.text(rect(r.left, r.top + 24, width, 18), label, SMALL, fg, DT_CENTER);
         } else {
             self.text(rect(r.left + 5, r.top, 24, 36), icon, ICON, fg, DT_CENTER);
-            self.text(rect(r.left + 29, r.top, 72, 36), &format!("{name} {state}"), SMALL, fg, DT_CENTER);
+            self.text(rect(r.left + 29, r.top, 72, 36), &format!("{name} {label}"), SMALL, fg, DT_CENTER);
         }
         self.zones.push((r, hit));
     }
@@ -398,12 +396,6 @@ struct Session {
     updates: mpsc::Receiver<(Request, dialtone::Result<Listing>)>,
     worker: tokio::task::JoinHandle<()>,
 }
-// Acknowledging dispatch is not confirmation that the player changed mode.
-struct ModeChange {
-    target: bool,
-    sent: Instant,
-    queried: bool,
-}
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SignIn {
     Restore,
@@ -415,7 +407,7 @@ struct App {
     auto_login: bool,
     memory_only: bool,
     restoring: bool,
-    modes: [Option<ModeChange>; 2],
+    modes: [crate::interactions::Toggle; 2],
     studio: studio::Studio,
     updater: dialtone::update::Updater,
     restart: Option<dialtone::update::Staged>,
@@ -774,6 +766,7 @@ impl App {
                 let report = s.engine.diagnostic.borrow_and_update();
                 self.report = report.summary();
                 if !self.report.is_empty() {
+                    self.modes = Default::default();
                     self.volume.sync(self.now.volume, Instant::now(), true);
                 }
                 self.error = report.primary().into();
@@ -872,19 +865,22 @@ impl App {
         dirty |= self.studio_tick(window);
         let mut refresh = false;
         for (slot, actual) in self.modes.iter_mut().zip([self.now.shuffle, self.now.repeat.enabled()]) {
-            let Some(change) = slot else { continue };
-            if actual == change.target || !self.now.paired || self.now.status == "Disconnected" {
-                *slot = None;
-                dirty = true;
-            } else if change.sent.elapsed() >= Duration::from_secs(6) {
-                *slot = None;
-                dirty = true;
-                if self.error.is_empty() {
-                    self.error = "Mode change unconfirmed. Showing the last reported settings.".into();
+            use crate::interactions::Sync;
+            if !self.now.paired || self.now.status == "Disconnected" {
+                dirty |= slot.shown(actual) != actual;
+                slot.cancel();
+                continue;
+            }
+            match slot.sync(actual, Instant::now()) {
+                Sync::Idle => {}
+                Sync::Confirmed => dirty = true,
+                Sync::Query => refresh = true,
+                Sync::Expired => {
+                    dirty = true;
+                    if self.error.is_empty() {
+                        self.error = "Spotify did not apply that shuffle or repeat change. Try again.".into();
+                    }
                 }
-            } else if !change.queried && change.sent.elapsed() >= Duration::from_secs(1) {
-                change.queried = true;
-                refresh = true;
             }
         }
         if refresh && self.studio.remote.is_none() && let Some(s) = &self.live
@@ -927,6 +923,12 @@ impl App {
         }
         dirty | self.art.update()
     }
+    fn shuffled(&self) -> bool {
+        self.modes[0].shown(self.now.shuffle)
+    }
+    fn repeating(&self) -> bool {
+        self.modes[1].shown(self.now.repeat.enabled())
+    }
     fn fraction(&self, hit: Hit, default: f64) -> f64 {
         self.drag.filter(|d| d.0 == hit).map_or(default, |d| d.2)
     }
@@ -934,7 +936,12 @@ impl App {
         let (w, h) = (self.width, self.height);
         let y = h - 110;
         let n = &self.now;
-        let shuffle = if n.shuffle { "On" } else { "Off" };
+        let shuffle = if self.shuffled() { "On" } else { "Off" };
+        let repeat = match (self.repeating(), n.repeat.enabled()) {
+            (true, false) => "All",
+            (false, _) => "Off",
+            _ => n.repeat.label(),
+        };
         let vol = self.fraction(Hit::Volume, self.volume.displayed(n.volume));
         let progress = self.fraction(Hit::Seek, n.elapsed() as f64 / n.duration.max(1) as f64);
         if only_bar {
@@ -1025,8 +1032,8 @@ impl App {
                 PALE,
                 DT_CENTER,
             );
-            p.mode(rect(10, 105, 40, 46), Hit::Shuffle, shuffle, self.modes[0].is_some(), true);
-            p.mode(rect(187, 105, 40, 46), Hit::Repeat, n.repeat.label(), self.modes[1].is_some(), true);
+            p.mode(rect(10, 105, 40, 46), Hit::Shuffle, shuffle, true);
+            p.mode(rect(187, 105, 40, 46), Hit::Repeat, repeat, true);
             for (x, hit, glyph, on) in [
                 (55, Hit::Prev, "\u{e892}", false),
                 (149, Hit::Next, "\u{e893}", false),
@@ -1779,8 +1786,8 @@ impl App {
         p.text(rect(96, y + 13, tw, 22), n.status, SMALL, accent_color(), 0);
         p.text(rect(96, y + 35, tw, 27), &n.name, BOLD, FG, 0);
         p.text(rect(96, y + 62, tw, 24), &n.by, SMALL, PALE, 0);
-        p.mode(rect(cx - 205, y + 14, 104, 36), Hit::Shuffle, shuffle, self.modes[0].is_some(), false);
-        p.mode(rect(cx + 101, y + 14, 104, 36), Hit::Repeat, n.repeat.label(), self.modes[1].is_some(), false);
+        p.mode(rect(cx - 205, y + 14, 104, 36), Hit::Shuffle, shuffle, false);
+        p.mode(rect(cx + 101, y + 14, 104, 36), Hit::Repeat, repeat, false);
         p.button(
             rect(cx - 94, y + 13, 39, 39),
             Hit::Prev,
@@ -2222,8 +2229,8 @@ impl App {
                                 s.engine.load(vec![d.uri.clone()], 0)?;
                             }
                         }
-                        Hit::Shuffle => sp.shuffle(!self.now.shuffle)?,
-                        Hit::Repeat => sp.repeat(!self.now.repeat.enabled())?,
+                        Hit::Shuffle => sp.shuffle(!self.shuffled())?,
+                        Hit::Repeat => sp.repeat(!self.repeating())?,
                         Hit::Prev => sp.prev()?,
                         Hit::Next => sp.next()?,
                         Hit::Play
@@ -2263,20 +2270,16 @@ impl App {
     fn click(&mut self, h: HWND, k: Hit, v: f64) {
         self.zones.clear();
         let mode = match k {
-            Hit::Shuffle => Some((0, !self.now.shuffle)),
-            Hit::Repeat => Some((1, !self.now.repeat.enabled())),
+            Hit::Shuffle => Some((0, !self.shuffled())),
+            Hit::Repeat => Some((1, !self.repeating())),
             _ => None,
         };
-        if mode.is_some_and(|(i, _)| self.modes[i].is_some()) {
-            invalidate(h);
-            return;
-        }
         match self.action(h, k, v.clamp(0., 1.)) {
             Err(e) => self.error = e.to_string(),
             Ok(()) => {
                 if let Some((i, target)) = mode {
                     self.error.clear();
-                    self.modes[i] = Some(ModeChange { target, sent: Instant::now(), queried: false });
+                    self.modes[i].set(target, Instant::now());
                 }
             }
         }

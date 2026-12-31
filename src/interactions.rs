@@ -115,6 +115,80 @@ fn volume_ignores_late_echo() {
     assert!(v.sync(12124, now, true));
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sync {
+    Idle,
+    Confirmed,
+    Query,
+    Expired,
+}
+/// A shuffle or repeat button. It shows the latest choice at once and never blocks another click.
+#[derive(Default)]
+pub struct Toggle {
+    pending: Option<(bool, Instant, bool)>,
+}
+impl Toggle {
+    pub fn shown(&self, actual: bool) -> bool {
+        self.pending.map_or(actual, |p| p.0)
+    }
+    pub fn set(&mut self, target: bool, now: Instant) {
+        self.pending = Some((target, now, false))
+    }
+    pub fn cancel(&mut self) {
+        self.pending = None
+    }
+    pub fn sync(&mut self, actual: bool, now: Instant) -> Sync {
+        let Some((target, since, queried)) = &mut self.pending else {
+            return Sync::Idle;
+        };
+        let age = now.duration_since(*since);
+        // Hold briefly so echoes of earlier clicks cannot flicker the button.
+        if actual == *target && age >= Duration::from_millis(400) {
+            self.pending = None;
+            Sync::Confirmed
+        } else if age >= Duration::from_secs(6) {
+            self.pending = None;
+            Sync::Expired
+        } else if actual != *target && !*queried && age >= Duration::from_secs(1) {
+            *queried = true;
+            Sync::Query
+        } else {
+            Sync::Idle
+        }
+    }
+}
+#[test]
+fn toggle_accepts_clicks_while_unconfirmed() {
+    let now = Instant::now();
+    let at = |ms| now + Duration::from_millis(ms);
+    let mut t = Toggle::default();
+    t.set(!t.shown(false), now);
+    assert!(t.shown(false));
+    // A second click before any confirmation turns it straight back off.
+    t.set(!t.shown(false), at(100));
+    assert!(!t.shown(false));
+    // The late echo of the first click must not show.
+    assert_eq!(t.sync(true, at(200)), Sync::Idle);
+    assert!(!t.shown(true));
+    assert_eq!(t.sync(false, at(600)), Sync::Confirmed);
+}
+#[test]
+fn toggle_queries_once_then_reverts() {
+    let now = Instant::now();
+    let at = |ms| now + Duration::from_millis(ms);
+    let mut t = Toggle::default();
+    t.set(true, now);
+    assert_eq!(t.sync(false, at(500)), Sync::Idle);
+    assert_eq!(t.sync(false, at(1000)), Sync::Query);
+    assert_eq!(t.sync(false, at(1250)), Sync::Idle);
+    assert!(t.shown(false));
+    assert_eq!(t.sync(false, at(6000)), Sync::Expired);
+    assert!(!t.shown(false));
+    t.set(true, now);
+    t.cancel();
+    assert!(!t.shown(false));
+}
+
 pub fn share_url(uri: &str) -> Option<String> {
     let mut parts = uri.split(':');
     if parts.next()? != "spotify" {

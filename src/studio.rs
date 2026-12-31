@@ -406,6 +406,9 @@ impl App {
                 Err(e) => {
                     self.error = e.to_string();
                     self.busy = false;
+                    if !poll {
+                        self.modes = Default::default();
+                    }
                     if poll {
                         self.now.active = false;
                         self.now.status = "Disconnected"
@@ -670,10 +673,10 @@ impl App {
                     .into(),
                     Hit::Next => "next".into(),
                     Hit::Prev => "previous".into(),
-                    Hit::Shuffle => format!("shuffle?state={}", !self.now.shuffle),
+                    Hit::Shuffle => format!("shuffle?state={}", !self.shuffled()),
                     Hit::Repeat => format!(
                         "repeat?state={}",
-                        if self.now.repeat.enabled() { "off" } else { "context" }
+                        if self.repeating() { "off" } else { "context" }
                     ),
                     Hit::Seek => format!(
                         "seek?position_ms={}",

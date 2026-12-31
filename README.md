@@ -20,7 +20,7 @@ Use **Settings → Auto sign-in** to turn automatic startup login off or on. Tur
 
 ## Playback indicators in 1.6.1
 
-Both players show shuffle (Off or On) and repeat (Off, All or One). An amber ellipsis means the player has yet to confirm a change. The repeat button toggles collection repeat. One appears when another controller selects single-track repeat. Click it to turn repeat off.
+Both players show shuffle (Off or On) and repeat (Off, All or One). Buttons switch as soon as you click, and you can click again right away. If Spotify does not apply the change within six seconds, the button returns to the actual setting. The repeat button toggles collection repeat. One appears when another controller selects single-track repeat. Click it to turn repeat off.
 
 ## New in 1.6.0
 

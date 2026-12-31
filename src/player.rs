@@ -404,6 +404,42 @@ async fn discover(dir: &Path, audio: crate::config::Audio) -> Result<(Socket, Op
 fn command(name: &str) -> Value {
     json!({"type":"command","command":name})
 }
+/// Soloist can answer a mode command with command_result alone, without options_changed.
+/// Results name the command but not its value, so remember what was sent.
+#[derive(Default)]
+struct Modes(Vec<(String, bool, usize)>);
+impl Modes {
+    fn sent(&mut self, v: &Value) {
+        let (Some(name), Some(on)) = (v["command"].as_str(), v["enabled"].as_bool()) else {
+            return;
+        };
+        if let Some(entry) = self.0.iter_mut().find(|e| e.0 == name) {
+            entry.1 = on;
+            entry.2 += 1;
+        } else {
+            self.0.push((name.into(), on, 1));
+        }
+    }
+    /// Returns the options to apply once the newest command of this kind is accepted.
+    fn accepted(&mut self, v: &Value, repeat: Repeat) -> Option<Value> {
+        let name = v["command"].as_str()?;
+        let i = self.0.iter().position(|e| e.0 == name)?;
+        self.0[i].2 -= 1;
+        if self.0[i].2 > 0 {
+            return None;
+        }
+        let on = self.0.swap_remove(i).1;
+        let mode = match (name, on, repeat) {
+            ("set_shuffle", ..) => return Some(json!({"options":{"shuffle":on}})),
+            ("set_repeat_track", true, _) => "track",
+            ("set_repeat_context", true, _) => "context",
+            ("set_repeat_track", false, Repeat::One) => "off",
+            ("set_repeat_context", false, Repeat::All) => "off",
+            _ => return None,
+        };
+        Some(json!({"options":{"repeat":mode}}))
+    }
+}
 pub struct Control {
     tx: mpsc::Sender<Value>,
     now: watch::Receiver<Now>,
@@ -497,6 +533,7 @@ impl Engine {
             now: now.clone(),
         };
         let worker = tokio::spawn(async move {
+            let mut modes = Modes::default();
             loop {
                 tokio::select! {
                 out=rx.recv()=>{
@@ -504,6 +541,7 @@ impl Engine {
                 if v["command"]=="play"&&!updates.borrow().active
                 && ws.send(Message::text(command("activate").to_string())).await.is_err(){break}
                 if ws.send(Message::text(v.to_string())).await.is_err(){break}
+                modes.sent(&v);
                 }
                 msg=ws.next()=>{
                 let Some(Ok(msg))=msg else{break};
@@ -512,8 +550,11 @@ impl Engine {
                 if !msg.is_text(){continue}
                 let Ok(v)=serde_json::from_slice::<Value>(&msg.into_data()) else{continue};
                 match v["type"].as_str().unwrap_or_default(){
-                "error"=>{let detail=v["message"].as_str().unwrap_or("Command failed").chars().take(150).collect::<String>();alerts.send_replace(Report(format!("Soloist: {detail}")));},
-                "command_result"=>{alerts.send_replace(Report::default());},
+                "error"=>{modes=Modes::default();let detail=v["message"].as_str().unwrap_or("Command failed").chars().take(150).collect::<String>();alerts.send_replace(Report(format!("Soloist: {detail}")));},
+                "command_result"=>{
+                let repeat=updates.borrow().repeat;
+                if let Some(options)=modes.accepted(&v,repeat){updates.send_modify(|state|state.apply(&options));}
+                alerts.send_replace(Report::default());},
                 "queue_changed"=>{list.send_replace(v["upcoming"].as_array().into_iter().flatten().take(20).filter_map(|entry|Item::from_soloist(&entry["item"])).collect());},
                 "auth_state"|"playback_state"|"position_sync"|"playback_changed"|"track_changed"|"device_changed"|"volume_changed"|"options_changed"=>{
                 updates.send_modify(|state|state.apply(&v));
@@ -586,6 +627,66 @@ mod tests {
             assert_eq!((remote.repeat, remote.shuffle), (n.repeat, n.shuffle));
         }
         Ok(())
+    }
+    #[tokio::test]
+    async fn accepted_modes_apply_without_options_changed() -> anyhow::Result<()> {
+        timeout(Duration::from_secs(5), async {
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let port = listener.local_addr()?.port();
+            let (go, mut gate) = mpsc::channel::<()>(1);
+            let server = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await?;
+                let mut ws = tokio_tungstenite::accept_async(stream).await?;
+                ws.send(Message::text(json!({"type":"auth_state","logged_in":true}).to_string())).await?;
+                // Each round reads its commands, then sends only command_result.
+                for count in [1, 1, 2, 2, 2] {
+                    let mut names = vec![];
+                    for _ in 0..count {
+                        let frame = ws.next().await.ok_or_else(|| anyhow::anyhow!("closed"))??;
+                        let v: Value = serde_json::from_slice(&frame.into_data())?;
+                        names.push(v["command"].clone());
+                    }
+                    for name in names {
+                        ws.send(Message::text(json!({"type":"command_result","command":name}).to_string())).await?;
+                    }
+                }
+                gate.recv().await;
+                Ok::<_, anyhow::Error>(())
+            });
+            let ws = connect(port).await.ok_or_else(|| anyhow::anyhow!("mock connection failed"))?;
+            let mut e = Engine::attach(ws, None).await?;
+            e.control.shuffle(true)?;
+            e.now.wait_for(|n| n.shuffle).await?;
+            e.control.shuffle(false)?;
+            e.now.wait_for(|n| !n.shuffle).await?;
+            e.control.repeat(true)?;
+            e.now.wait_for(|n| n.repeat == Repeat::All).await?;
+            e.control.repeat(false)?;
+            e.now.wait_for(|n| n.repeat == Repeat::Off).await?;
+            // Two quick clicks: only the newest value is applied.
+            e.control.shuffle(false)?;
+            e.control.shuffle(true)?;
+            e.now.wait_for(|n| n.shuffle).await?;
+            go.send(()).await?;
+            server.await??;
+            e.close().await;
+            Ok(())
+        })
+        .await?
+    }
+    #[test]
+    fn accepted_modes_wait_for_newest() {
+        let mut m = Modes::default();
+        let send = |on: bool| json!({"command":"set_shuffle","enabled":on});
+        let ok = json!({"type":"command_result","command":"set_shuffle"});
+        m.sent(&send(true));
+        m.sent(&send(false));
+        assert_eq!(m.accepted(&ok, Repeat::Off), None);
+        assert_eq!(m.accepted(&ok, Repeat::Off), Some(json!({"options":{"shuffle":false}})));
+        assert_eq!(m.accepted(&ok, Repeat::Off), None);
+        m.sent(&json!({"command":"set_repeat_track","enabled":false}));
+        let track = json!({"command":"set_repeat_track"});
+        assert_eq!(m.accepted(&track, Repeat::One), Some(json!({"options":{"repeat":"off"}})));
     }
     #[test]
     fn activation_and_volume_events() {
