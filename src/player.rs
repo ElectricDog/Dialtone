@@ -135,6 +135,16 @@ impl Now {
         }
         Ok(n)
     }
+    /// Freeze the transport at its current position after losing Soloist.
+    pub fn disconnect(&mut self) {
+        self.position = self.elapsed();
+        self.at = Instant::now();
+        self.active = false;
+        self.status = "Reconnecting";
+    }
+    pub fn volume_percent(&self) -> u8 {
+        ((self.volume as u32 * 100 + 32767) / 65535) as u8
+    }
     pub fn elapsed(&self) -> u32 {
         let delta = if self.status == "Playing" {
             (self.at.elapsed().as_secs_f64() * 1000. * self.speed) as u32
@@ -277,14 +287,20 @@ fn running(dir: &Path) -> bool {
     {
         use windows_sys::Win32::{
             Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, GetLastError},
-            System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
+            System::Threading::{
+                GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+            },
         };
         unsafe {
             let proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, id);
             if proc.is_null() {
                 return GetLastError() != ERROR_INVALID_PARAMETER;
             }
+            // A crashed process stays openable while anything still holds a handle to it.
+            let mut code = 259;
+            GetExitCodeProcess(proc, &mut code);
             CloseHandle(proc);
+            return code == 259;
         }
     }
     true
@@ -567,7 +583,7 @@ impl Engine {
                 }
             }
             alerts.send_replace(Report(
-                "Soloist disconnected. Restart Soloist and reopen Dialtone.".into(),
+                "Soloist disconnected.".into(),
             ));
         });
         Ok(Self {
@@ -579,9 +595,19 @@ impl Engine {
             child,
         })
     }
+    pub fn take_child(&mut self) -> Option<Child> {
+        self.child.take()
+    }
+    /// Stops what is left of a failed Soloist, then finds or launches a new one.
+    pub async fn reopen(child: Option<Child>, audio: crate::config::Audio) -> Result<Self> {
+        if let Some(mut child) = child {
+            let _ = child.kill().await;
+        }
+        Self::open(audio).await
+    }
     pub fn check(&self) -> Result<()> {
         if self.worker.is_finished() {
-            Err(Error::Message("Soloist disconnected. Reopen Dialtone."))
+            Err(Error::Message("Soloist disconnected."))
         } else {
             Ok(())
         }
@@ -699,6 +725,15 @@ mod tests {
         assert_eq!((n.volume as u32 * 100 + 32767) / 65535, 23);
         n.apply(&json!({"type":"auth_state","logged_in":false}));
         assert!(!n.paired && !n.active);
+    }
+    #[test]
+    fn disconnect_freezes_position() {
+        let mut n = Now::default();
+        n.apply(&json!({"type":"playback_state","is_active":true,"status":"playing","volume":35,"position":{"position_ms":5000}}));
+        n.duration = 60000;
+        n.disconnect();
+        assert!(!n.active && (5000..6000).contains(&n.elapsed()));
+        assert_eq!(n.volume_percent(), 35);
     }
     #[test]
     fn soloist_key_boundaries() {

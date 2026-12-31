@@ -1,13 +1,81 @@
 // Win32 operations which can reenter the window procedure run without an App borrow.
 use super::*;
 use windows_sys::Win32::{
-    System::{DataExchange::*, Memory::*},
+    System::{DataExchange::*, Memory::*, Registry::*},
     UI::Shell::*,
 };
 pub const SWITCH: u32 = WM_APP + 12;
 pub const TRAY: u32 = WM_APP + 13;
 pub const HIDE: u32 = WM_APP + 14;
 pub const PIN: u32 = WM_APP + 15;
+pub const SHOW: u32 = WM_APP + 16;
+
+const RUN: *const u16 = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+fn startup_command() -> anyhow::Result<Vec<u16>> {
+    let exe = std::env::current_exe()?;
+    let line = wide(&format!("\"{}\" --background", exe.display()));
+    anyhow::ensure!(
+        line.len() <= 260,
+        "Move Dialtone to a folder with a shorter path first."
+    );
+    Ok(line)
+}
+/// On only when Windows would start this exact copy.
+pub fn startup() -> bool {
+    let Ok(want) = startup_command() else {
+        return false;
+    };
+    let mut have = [0u16; 262];
+    let mut size = size_of_val(&have) as u32;
+    let found = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            RUN,
+            w!("Dialtone"),
+            RRF_RT_REG_SZ,
+            null_mut(),
+            have.as_mut_ptr().cast(),
+            &mut size,
+        )
+    } == 0;
+    found && have.starts_with(&want)
+}
+pub fn set_startup(on: bool) -> anyhow::Result<()> {
+    let code = unsafe {
+        if on {
+            let line = startup_command()?;
+            RegSetKeyValueW(
+                HKEY_CURRENT_USER,
+                RUN,
+                w!("Dialtone"),
+                REG_SZ,
+                line.as_ptr().cast(),
+                (line.len() * 2) as u32,
+            )
+        } else {
+            RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN, w!("Dialtone"))
+        }
+    };
+    // 2: already absent.
+    anyhow::ensure!(
+        code == 0 || !on && code == 2,
+        "Windows did not save the startup setting ({code})."
+    );
+    Ok(())
+}
+/// Hidden in the tray: give back artwork memory and wake less often.
+pub fn sleep(h: HWND) {
+    unsafe {
+        SetTimer(h, 1, 1000, None);
+    }
+    APP.with(|c| {
+        if let Ok(mut guard) = c.try_borrow_mut()
+            && let Some(app) = guard.as_mut()
+        {
+            app.art.release();
+        }
+    });
+}
 
 pub fn copy(h: HWND, s: &str) -> anyhow::Result<()> {
     let data = wide(s);
@@ -158,6 +226,14 @@ pub fn switch(h: HWND) {
 }
 pub fn restore(h: HWND) {
     unsafe {
+        SetTimer(h, 1, 250, None);
+        APP.with(|c| {
+            if let Ok(mut guard) = c.try_borrow_mut()
+                && let Some(app) = guard.as_mut()
+            {
+                app.art_dirty = true;
+            }
+        });
         ShowWindow(h, SW_SHOW);
         if IsIconic(h) != 0 {
             ShowWindow(h, SW_RESTORE);

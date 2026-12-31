@@ -4,7 +4,7 @@ use dialtone::{
         Detail,
         control::{Command, Device, Event},
     },
-    music::{Lyrics, lookup},
+    music::{Lyrics, lookup, saved},
 };
 use std::collections::{BTreeMap, VecDeque};
 use tokio::sync::oneshot::{self, error::TryRecvError};
@@ -34,6 +34,7 @@ pub struct Studio {
     pending: Vec<Pending>,
     consent: bool,
     track: String,
+    sought: bool,
     lyrics: Option<Lyrics>,
     message: String,
     lookup: Option<oneshot::Receiver<anyhow::Result<Lyrics>>>,
@@ -42,6 +43,11 @@ fn block_path() -> anyhow::Result<PathBuf> {
     Ok(path()
         .ok_or_else(|| anyhow::anyhow!("Missing local app folder"))?
         .with_file_name("blocked-artists.json"))
+}
+fn lyric_dir(memory_only: bool) -> Option<PathBuf> {
+    path()
+        .filter(|_| !memory_only)
+        .map(|p| p.with_file_name("lyrics"))
 }
 struct Pending {
     poll: bool,
@@ -81,14 +87,19 @@ impl Studio {
     pub fn open(&self) -> bool {
         self.panel != Panel::Closed
     }
-    fn lines(&mut self, n: &Now, runtime: &Runtime) {
-        if !self.consent || self.panel != Panel::Lyrics {
+    fn lines(&mut self, n: &Now, runtime: &Runtime, memory_only: bool) {
+        if self.panel != Panel::Lyrics {
             return;
         }
         if self.track != n.uri {
             self.track = n.uri.clone();
-            self.lyrics = None;
             self.lookup = None;
+            self.sought = false;
+            self.lyrics = lyric_dir(memory_only).and_then(|d| saved(&d, &n.uri));
+        }
+        // Saved lyrics need no network request, so they need no consent either.
+        if self.lyrics.is_none() && self.consent && !self.sought {
+            self.sought = true;
             if self.track.starts_with("spotify:track:") {
                 let (mut tx, rx) = oneshot::channel();
                 let task = lookup(
@@ -96,6 +107,7 @@ impl Studio {
                     n.artist_detail.as_ref().map_or(&n.by, |d| &d.name).clone(),
                     n.album.clone(),
                     n.duration,
+                    lyric_dir(memory_only).map(|d| (d, n.uri.clone())),
                 );
                 runtime.spawn(async move {
                     tokio::select! {
@@ -206,7 +218,7 @@ impl Studio {
             0,
         );
         if self.panel == Panel::Lyrics {
-            if !self.consent {
+            if self.lyrics.is_none() && !self.consent {
                 p.text(rect(12,mid-32,w-24,32),"While open, send title, artist, album and duration to LRCLIB for timed lyrics?",TEXT,FG,DT_CENTER);
                 p.button(
                     rect(w / 2 - 110, mid + 18, 220, 42),
@@ -413,7 +425,7 @@ impl App {
         }
         let visible = !self.mini && unsafe { IsWindowVisible(h) != 0 && IsIconic(h) == 0 };
         if visible {
-            self.studio.lines(&self.now, &self.runtime);
+            self.studio.lines(&self.now, &self.runtime, self.memory_only);
         }
         dirty
     }

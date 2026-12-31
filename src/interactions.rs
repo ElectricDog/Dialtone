@@ -115,6 +115,69 @@ fn volume_ignores_late_echo() {
     assert!(v.sync(12124, now, true));
 }
 
+/// Spaces out Soloist restarts and gives up on a crash loop.
+#[derive(Default)]
+pub struct Backoff {
+    tries: usize,
+    at: Option<Instant>,
+    up: Option<Instant>,
+}
+impl Backoff {
+    const WAITS: [u64; 5] = [0, 2, 5, 15, 30];
+    /// Schedules the next attempt. Returns false once attempts run out.
+    pub fn failed(&mut self, now: Instant) -> bool {
+        if self
+            .up
+            .take()
+            .is_some_and(|t| now.duration_since(t) >= Duration::from_secs(60))
+        {
+            self.tries = 0;
+        }
+        self.at = Self::WAITS
+            .get(self.tries)
+            .map(|&s| now + Duration::from_secs(s));
+        self.tries += 1;
+        self.at.is_some()
+    }
+    pub fn due(&mut self, now: Instant) -> bool {
+        let due = self.at.is_some_and(|t| now >= t);
+        if due {
+            self.at = None
+        }
+        due
+    }
+    pub fn recovered(&mut self, now: Instant) {
+        self.up = Some(now)
+    }
+    pub fn retry_now(&mut self, now: Instant) {
+        self.tries = 0;
+        self.at = Some(now)
+    }
+}
+#[test]
+fn restarts_back_off_then_stop() {
+    let mut now = Instant::now();
+    let mut b = Backoff::default();
+    for wait in Backoff::WAITS {
+        assert!(b.failed(now));
+        if wait > 0 {
+            assert!(!b.due(now));
+        }
+        now += Duration::from_secs(wait);
+        assert!(b.due(now));
+        assert!(!b.due(now));
+        // Dying again soon after a restart still counts toward the limit.
+        b.recovered(now);
+        now += Duration::from_secs(1);
+    }
+    assert!(!b.failed(now) && !b.due(now));
+    b.retry_now(now);
+    assert!(b.due(now));
+    b.recovered(now);
+    now += Duration::from_secs(60);
+    assert!(b.failed(now) && b.due(now));
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sync {
     Idle,

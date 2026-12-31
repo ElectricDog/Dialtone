@@ -1,6 +1,9 @@
 // Text-only synchronized lyric lookup. No Spotify token or audio goes to LRCLIB.
 use serde::Deserialize;
-use std::time::Duration;
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 #[derive(Default)]
 pub struct Lyrics(pub Vec<(u32, String)>);
 impl Lyrics {
@@ -50,6 +53,42 @@ impl Lyrics {
         self.0.partition_point(|v| v.0 <= pos).checked_sub(1)
     }
 }
+/// Saved lyric files: small text files on disk, only the open song is held in memory.
+const SAVED: usize = 500;
+fn file(dir: &Path, uri: &str) -> Option<PathBuf> {
+    let id = uri.strip_prefix("spotify:track:")?;
+    (!id.is_empty() && id.len() <= 64 && id.bytes().all(|c| c.is_ascii_alphanumeric()))
+        .then(|| dir.join(format!("{id}.lrc")))
+}
+pub fn saved(dir: &Path, uri: &str) -> Option<Lyrics> {
+    let path = file(dir, uri)?;
+    if std::fs::metadata(&path).ok()?.len() > 1_000_000 {
+        return None;
+    }
+    let lyrics = Lyrics::parse(&std::fs::read_to_string(path).ok()?);
+    (!lyrics.0.is_empty()).then_some(lyrics)
+}
+fn save(dir: &Path, uri: &str, raw: &str, keep: usize) -> std::io::Result<()> {
+    let Some(path) = file(dir, uri) else {
+        return Ok(());
+    };
+    std::fs::create_dir_all(dir)?;
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, raw)?;
+    std::fs::rename(tmp, path)?;
+    let mut files: Vec<_> = std::fs::read_dir(dir)?
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "lrc"))
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .collect();
+    if files.len() > keep {
+        files.sort();
+        for (_, old) in &files[..files.len() - keep] {
+            let _ = std::fs::remove_file(old);
+        }
+    }
+    Ok(())
+}
 #[derive(Deserialize)]
 struct Record {
     #[serde(rename = "syncedLyrics")]
@@ -60,6 +99,7 @@ pub async fn lookup(
     artist: String,
     album: String,
     duration: u32,
+    keep: Option<(PathBuf, String)>,
 ) -> anyhow::Result<Lyrics> {
     let c = reqwest::Client::builder()
         .user_agent(concat!(
@@ -98,8 +138,13 @@ pub async fn lookup(
         bytes.extend_from_slice(&chunk);
     }
     let rec: Record = serde_json::from_slice(&bytes)?;
-    let lyrics = Lyrics::parse(&rec.synced.unwrap_or_default());
+    let raw = rec.synced.unwrap_or_default();
+    let lyrics = Lyrics::parse(&raw);
     anyhow::ensure!(!lyrics.0.is_empty(), "No synchronized lyrics available");
+    if let Some((dir, uri)) = keep {
+        // A full or read-only disk must not hide lyrics that already arrived.
+        let _ = save(&dir, &uri, &raw, SAVED);
+    }
     Ok(lyrics)
 }
 pub fn reorder<T>(rows: &mut Vec<T>, from: usize, to: usize) -> bool {
@@ -125,6 +170,23 @@ mod tests {
             assert_eq!(l.at(l.start(i).unwrap()), Some(i));
         }
         assert_eq!(l.start(3), None);
+    }
+    #[test]
+    fn saved_lyrics_are_bounded() -> anyhow::Result<()> {
+        let dir = std::env::temp_dir().join(format!("dialtone-lrc-{}", rand::random::<u64>()));
+        assert!(saved(&dir, "spotify:track:a").is_none());
+        for id in ["a", "b", "c"] {
+            save(&dir, &format!("spotify:track:{id}"), "[00:01.00]hi", 2)?;
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(saved(&dir, "spotify:track:a").is_none());
+        assert_eq!(saved(&dir, "spotify:track:c").expect("saved").start(0), Some(1000));
+        assert_eq!(std::fs::read_dir(&dir)?.count(), 2);
+        for bad in ["spotify:track:../x", "spotify:track:", "spotify:episode:a"] {
+            assert!(file(&dir, bad).is_none());
+        }
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
     }
     #[test]
     fn drag_both_ways() {

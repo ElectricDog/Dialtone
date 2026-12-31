@@ -114,6 +114,11 @@ impl Art {
             true
         });
     }
+    /// Drop decoded covers while nothing is on screen. They reload when needed.
+    pub fn release(&mut self) {
+        self.request(vec![]);
+        self.cache = VecDeque::new();
+    }
     pub fn update(&mut self) -> bool {
         let mut dirty = false;
         while let Ok(entry) = self.rx.try_recv() {

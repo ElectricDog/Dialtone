@@ -12,7 +12,7 @@ From 1.5.0 onward, choose **Check for updates** on the sign-in screen or in Sett
 
 The updater checks the public ElectricDog/Dialtone repository ID and stable release tag, downloads Dialtone.exe over HTTPS, and checks its size and GitHub-provided SHA-256 digest before installation. It requires no GitHub token or Spotify sign-in. The previous executable stays in the same folder with a backup name. If necessary, close Dialtone and restore the backup by renaming it Dialtone.exe. Updates do not replace Soloist or the documentation. Builds are unsigned. The digest checks download integrity and is not a publisher signature. Keep antivirus protection enabled.
 
-## Automatic sign-in in 1.6.2
+## Automatic sign-in
 
 Dialtone now restores your existing login by default. If prompted, choose **Connect Spotify & Soloist** once. Leave the key field blank if Soloist already has it. On later launches Dialtone uses the saved client ID and the refresh token in Windows Credential Manager. If Spotify revokes access, choose Connect to authorize again. Temporary network errors leave the saved credential in place.
 
@@ -26,7 +26,7 @@ Both players show shuffle (Off or On) and repeat (Off, All or One). Buttons swit
 
 Approve the Spotify browser prompt once after upgrading. The new permissions cover playback control and editing playlists. Keep your existing Soloist installation.
 
-- **Lyrics** follows playback and seeking. Click a line to jump to that part of the song. Allow lookup for this session to send the track name, artist, album and duration to [LRCLIB](https://lrclib.net) while the panel is visible. No Spotify credentials are shared. Some recordings have no timed match.
+- **Lyrics** follows playback and seeking. Click a line to jump to that part of the song. Allow lookup for this session to send the track name, artist, album and duration to [LRCLIB](https://lrclib.net) while the panel is visible. No Spotify credentials are shared. Some recordings have no timed match. Found lyrics are saved as small text files in `%LOCALAPPDATA%/Dialtone/lyrics`, up to 500 songs, so they open offline and without a new request. Delete a file to look that song up again. Memory-only mode saves none.
 - **Playlists → New playlist** creates a private playlist. Type the name above and press Enter. Use **Rename** inside a playlist. Right-click a song to add it to a playlist, or remove it from the open playlist. Removing by track URI can remove all copies. Spotify controls editing rights.
 - **Queue** lets you drag song titles into a new order or click − to remove a row. Turn shuffle off and click **Play order** to start the edited list immediately from the first song on your active device. This starts a playback context. Spotify may still prioritize manually queued songs. **Reset** or leaving Queue discards the draft. Spotify does not expose a direct live queue reorder endpoint.
 - **Outputs** or **D** opens the Connect picker. Select Dialtone for local playback, or a controllable device reported by Spotify. Transfers require a compatible account and device. Remote status refreshes about every four seconds. Soloist remains required for startup. Local quality settings affect Soloist only.
@@ -41,7 +41,9 @@ The Windows release workflow runs when Cargo.toml changes on main. For a new rel
 This release takes inspiration from [Spotifast](https://github.com/crmne/spotifast). These controls use Dialtone's existing Windows UI and Soloist session.
 
 - Click **Mini** or press F2 with the main window focused. Click **Pin** or press Q to keep it on top. Use **Full**, F2 or Escape to return. The mini player includes the timeline, queue transport, shuffle, repeat, mute, volume and heart.
-- Click **Tray** or press F3 to hide the window and continue playback. Click the notification icon to return. Right-click it for transport controls, switching window size or quitting. Windows may put the icon under the overflow arrow. Closing the window still exits Dialtone.
+- Click **Tray** or press F3 to hide the window and continue playback. Click the notification icon to return. Right-click it for transport controls, switching window size or quitting. Windows may put the icon under the overflow arrow. While hidden, Dialtone releases its artwork memory. Closing the window exits Dialtone unless you turn on **Settings → Close button hides to tray**. Quit from the notification icon.
+- Turn on **Settings → Start with Windows** to launch into the notification area with no window. This adds one entry for your Windows account and turning it off removes it. Starting Dialtone again while it is running brings back the open copy.
+- If Soloist stops, Dialtone restarts it at the current volume, up to five times with growing delays, and resumes the song that was playing. Press play to try again after that.
 - Right-click a song, a cover card or the now-playing bar to copy its Spotify link, title or artist names, or open Spotify. Queue and artist/album navigation appear for supported items when metadata is available.
 - Use the arrows on Home to browse up to 20 items per row. Only visible covers and the current song need artwork requests.
 - Choose Mint, Sky, Iris or Peach in Settings. The preference is saved in %LOCALAPPDATA%/Dialtone/accent.

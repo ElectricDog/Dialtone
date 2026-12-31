@@ -166,6 +166,8 @@ enum Hit {
     Shelf(usize, bool),
     AutoOutput,
     AutoLogin,
+    Startup,
+    CloseTray,
     Output,
     Mute,
     Favorite,
@@ -402,7 +404,24 @@ enum SignIn {
     Switch,
 }
 
+/// Brings Soloist back after it exits, without another sign-in.
+#[derive(Default)]
+struct Recovery {
+    down: bool,
+    wait: crate::interactions::Backoff,
+    task: Option<tokio::sync::oneshot::Receiver<dialtone::Result<Engine>>>,
+    // The song that was playing here, and when Soloist came back.
+    resume: Option<(String, u32)>,
+    since: Option<Instant>,
+    seek: Option<(String, u32, Instant)>,
+    volume: Option<u8>,
+}
+
 struct App {
+    recovery: Recovery,
+    startup: bool,
+    close_tray: bool,
+    background: bool,
     auto_login: bool,
     memory_only: bool,
     restoring: bool,
@@ -455,6 +474,10 @@ thread_local! {static APP:RefCell<Option<App>>=const{RefCell::new(None)};}
 impl App {
     fn new(runtime: Runtime) -> Self {
         Self {
+            recovery: Default::default(),
+            startup: windows_tools::startup(),
+            close_tray: path().is_some_and(|p| p.with_file_name("close-to-tray").exists()),
+            background: false,
             modes: Default::default(),
             studio: studio::Studio::new(),
             mini: false,
@@ -583,6 +606,8 @@ impl App {
         }
         self.restoring = mode == SignIn::Restore;
         let audio = self.audio;
+        // The network is often not up yet when Windows starts Dialtone.
+        let mut patience = if self.background { 6 } else { 0 };
         let key = unsafe {
             let mut buf = zeroize::Zeroizing::new(vec![0u16; 4098]);
             let size = GetWindowTextW(self.secret, buf.as_mut_ptr(), 4098);
@@ -597,7 +622,16 @@ impl App {
         self.runtime.spawn(async move {
             let result = async {
                 let api = if mode == SignIn::Restore {
-                    let Some(saved) = Api::restore(&cfg).await? else {
+                    let restored = loop {
+                        match Api::restore(&cfg).await {
+                            Err(dialtone::Error::Network(_)) if patience > 0 => {
+                                patience -= 1;
+                                tokio::time::sleep(Duration::from_secs(10)).await;
+                            }
+                            result => break result?,
+                        }
+                    };
+                    let Some(saved) = restored else {
                         return Ok(None);
                     };
                     saved
@@ -672,6 +706,121 @@ impl App {
             s.request.send_replace(req);
         }
     }
+    fn recover(&mut self) -> bool {
+        let now = Instant::now();
+        let r = &mut self.recovery;
+        let Some(s) = &mut self.live else {
+            return false;
+        };
+        if let Some(rx) = &mut r.task {
+            use tokio::sync::oneshot::error::TryRecvError;
+            let result = match rx.try_recv() {
+                Ok(v) => v,
+                Err(TryRecvError::Empty) => return false,
+                Err(_) => Err(dialtone::Error::Message("Soloist restart stopped.")),
+            };
+            r.task = None;
+            match result {
+                Ok(engine) => {
+                    s.engine = engine;
+                    r.down = false;
+                    r.wait.recovered(now);
+                    r.since = Some(now);
+                    self.error.clear();
+                    self.report.clear();
+                    if self.studio.remote.is_none() {
+                        self.now = s.engine.now.borrow().clone();
+                        if self.req.view == View::Queue {
+                            self.fetch(View::Queue, 0)
+                        }
+                    }
+                }
+                Err(e) => {
+                    let e = e.to_string();
+                    // Retrying cannot fix an expired build.
+                    if e.starts_with("Your Soloist build expired") || !r.wait.failed(now) {
+                        self.now.status = "Stopped";
+                        self.error = format!("{e} Press play to try again.");
+                    }
+                }
+            }
+            return true;
+        }
+        if r.down {
+            if r.wait.due(now) {
+                let child = s.engine.take_child();
+                let mut audio = self.audio;
+                // Come back at the volume in use, not the configured starting volume.
+                audio.volume = r.volume.unwrap_or(audio.volume);
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                r.task = Some(rx);
+                self.runtime.spawn(async move {
+                    let _ = tx.send(Engine::reopen(child, audio).await);
+                });
+            }
+            return false;
+        }
+        if self.studio.remote.is_some() || s.engine.check().is_ok() {
+            return false;
+        }
+        r.down = true;
+        r.since = None;
+        // A restart that dies early has reported no song or volume yet. Keep what we knew.
+        if !self.now.uri.is_empty() {
+            r.volume = Some(self.now.volume_percent());
+        }
+        if self.now.active && self.now.status == "Playing" {
+            r.resume = Some((self.now.uri.clone(), self.now.elapsed()));
+        }
+        self.now.disconnect();
+        self.modes = Default::default();
+        self.error = if r.wait.failed(now) {
+            "Soloist stopped. Reconnecting…"
+        } else {
+            self.now.status = "Stopped";
+            "Soloist keeps stopping. Press play to try again."
+        }
+        .into();
+        true
+    }
+    fn resume(&mut self) {
+        let r = &mut self.recovery;
+        if let (Some((uri, ms, asked)), Some(s)) = (&r.seek, &self.live) {
+            let ready = self.now.status == "Playing" && self.now.uri == *uri;
+            if ready && self.now.elapsed() + 3000 < *ms {
+                let _ = s.engine.control.set_position_ms(*ms);
+            }
+            if ready || asked.elapsed() >= Duration::from_secs(10) {
+                r.seek = None;
+            }
+        }
+        let Some(since) = r.since else { return };
+        if self.studio.remote.is_some() || since.elapsed() >= Duration::from_secs(30) {
+            r.since = None;
+            r.resume = None;
+            return;
+        }
+        // Give Soloist a moment to report whether something already plays elsewhere.
+        if !self.now.paired || since.elapsed() < Duration::from_secs(2) {
+            return;
+        }
+        r.since = None;
+        let (Some((uri, ms)), Some(s)) = (r.resume.take(), &self.live) else {
+            return;
+        };
+        if self.now.status == "Playing" {
+            return;
+        }
+        r.seek = Some((uri.clone(), ms, Instant::now()));
+        let result = if self.now.uri.is_empty() {
+            s.engine.load(vec![uri], 0)
+        } else {
+            s.engine.control.play_pause()
+        };
+        if let Err(e) = result {
+            self.error = e.to_string()
+        }
+    }
     fn tick(&mut self, window: HWND) -> bool {
         let mut dirty = false;
         if let Some(note) = self.updater.poll() {
@@ -730,15 +879,8 @@ impl App {
             }
             dirty = true;
         }
+        dirty |= self.recover();
         if let Some(s) = &mut self.live {
-            if self.studio.remote.is_none()
-                && let Err(e) = s.engine.check()
-            {
-                if self.error.is_empty() {
-                    self.error = e.to_string();
-                    dirty = true;
-                }
-            }
             if self.studio.remote.is_none() && s.engine.now.has_changed().unwrap_or(false) {
                 let n = s.engine.now.borrow_and_update().clone();
 
@@ -802,6 +944,7 @@ impl App {
                 dirty = true;
             }
         }
+        self.resume();
         let mut refresh_likes = false;
         if let Some(s) = &mut self.live {
             if self.studio.remote.is_none()
@@ -887,6 +1030,10 @@ impl App {
         {
             self.error = e.to_string();
             dirty = true;
+        }
+        // Hidden in the tray: covers wait until the window is back.
+        if unsafe { IsWindowVisible(window) } == 0 {
+            return dirty;
         }
         if self.art_dirty || dirty {
             let mut urls = Vec::new();
@@ -1174,13 +1321,17 @@ impl App {
             p.fill(rect(14, y - 119, 162, 104), BOX, 13);
             p.text(
                 rect(27, y - 113, 135, 27),
-                if n.paired {
+                if self.recovery.down && n.status == "Stopped" {
+                    "○   Soloist stopped"
+                } else if self.recovery.down {
+                    "○   Reconnecting"
+                } else if n.paired {
                     "●   Soloist online"
                 } else {
                     "○   Pair Soloist"
                 },
                 SMALL,
-                if n.paired { accent_color() } else { GOLD },
+                if n.paired && !self.recovery.down { accent_color() } else { GOLD },
                 0,
             );
             p.text(rect(27, y - 86, 130, 22), &self.ram, SMALL, PALE, 0);
@@ -1870,9 +2021,9 @@ impl App {
         if self.info {
             p.zones.clear();
             let x = w / 2 - 289;
-            let t = h / 2 - 250;
-            p.fill(rect(x - 1, t - 1, 580, 502), LINE, 20);
-            p.fill(rect(x, t, 578, 500), SIDE, 20);
+            let t = h / 2 - 268;
+            p.fill(rect(x - 1, t - 1, 580, 538), LINE, 20);
+            p.fill(rect(x, t, 578, 536), SIDE, 20);
             p.text(rect(x + 16, t + 14, 116, 42), "Settings", TITLE, FG, 0);
             p.button(
                 rect(x + 135, t + 16, 93, 36),
@@ -1935,17 +2086,31 @@ impl App {
                 SMALL,
                 self.auto_login && !self.memory_only,
             );
+            p.button(
+                rect(x + 24, t + 177, 259, 32),
+                Hit::Startup,
+                if self.startup { "Start with Windows   ·   On" } else { "Start with Windows   ·   Off" },
+                SMALL,
+                self.startup,
+            );
+            p.button(
+                rect(x + 292, t + 177, 259, 32),
+                Hit::CloseTray,
+                if self.close_tray { "Close button hides to tray   ·   On" } else { "Close button hides to tray   ·   Off" },
+                SMALL,
+                self.close_tray,
+            );
             p.text(
-                rect(x + 24, t + 184, 530, 26),
+                rect(x + 24, t + 220, 530, 26),
                 "AUDIO   /   NEXT DIALTONE-MANAGED SOLOIST START",
                 SMALL,
                 accent_color(),
                 0,
             );
-            p.text(rect(x + 24, t + 216, 188, 30), "Normalization", BOLD, FG, 0);
+            p.text(rect(x + 24, t + 252, 188, 30), "Normalization", BOLD, FG, 0);
             for (i, mode) in dialtone::config::Audio::MODES.iter().enumerate() {
                 p.button(
-                    rect(x + 211 + i as i32 * 69, t + 215, 64, 31),
+                    rect(x + 211 + i as i32 * 69, t + 251, 64, 31),
                     Hit::Audio(i as u8),
                     mode,
                     SMALL,
@@ -1953,53 +2118,53 @@ impl App {
                 );
             }
             p.text(
-                rect(x + 24, t + 259, 230, 31),
+                rect(x + 24, t + 295, 230, 31),
                 "Starting volume",
                 BOLD,
                 FG,
                 0,
             );
             p.button(
-                rect(x + 401, t + 259, 40, 31),
+                rect(x + 401, t + 295, 40, 31),
                 Hit::Audio(5),
                 "−",
                 BOLD,
                 false,
             );
             p.text(
-                rect(x + 443, t + 259, 65, 31),
+                rect(x + 443, t + 295, 65, 31),
                 &format!("{}%", self.audio.volume),
                 BOLD,
                 FG,
                 DT_CENTER,
             );
             p.button(
-                rect(x + 510, t + 259, 40, 31),
+                rect(x + 510, t + 295, 40, 31),
                 Hit::Audio(6),
                 "+",
                 BOLD,
                 false,
             );
             p.text(
-                rect(x + 24, t + 303, 262, 31),
+                rect(x + 24, t + 339, 262, 31),
                 "Exclusive output",
                 BOLD,
                 FG,
                 0,
             );
             p.button(
-                rect(x + 450, t + 303, 100, 31),
+                rect(x + 450, t + 339, 100, 31),
                 Hit::Audio(7),
                 if self.audio.exclusive { "On" } else { "Off" },
                 SMALL,
                 self.audio.exclusive,
             );
-            p.text(rect(x+24,t+342,529,48),"Exclusive access may silence other apps. It does not raise the stream bitrate. Restart Dialtone to apply audio changes.",SMALL,PALE,DT_WORDBREAK);
-            p.fill(rect(x + 24, t + 393, 530, 1), LINE, 0);
-            p.text(rect(x + 24, t + 400, 126, 30), "Accent color", BOLD, FG, 0);
+            p.text(rect(x+24,t + 378,529,48),"Exclusive access may silence other apps. It does not raise the stream bitrate. Restart Dialtone to apply audio changes.",SMALL,PALE,DT_WORDBREAK);
+            p.fill(rect(x + 24, t + 429, 530, 1), LINE, 0);
+            p.text(rect(x + 24, t + 436, 126, 30), "Accent color", BOLD, FG, 0);
             for (i, name) in ["Mint", "Sky", "Iris", "Peach"].into_iter().enumerate() {
                 p.button(
-                    rect(x + 174 + 95 * i as i32, t + 400, 91, 30),
+                    rect(x + 174 + 95 * i as i32, t + 436, 91, 30),
                     Hit::Theme(i),
                     name,
                     SMALL,
@@ -2018,7 +2183,7 @@ impl App {
                 "Connected. Audio settings are saved automatically."
             };
             p.text(
-                rect(x + 24, t + 441, 532, 52),
+                rect(x + 24, t + 477, 532, 52),
                 detail,
                 TEXT,
                 if self.error.is_empty() { PALE } else { GOLD },
@@ -2101,6 +2266,21 @@ impl App {
                     return Err(e.into());
                 }
                 self.auto_login = !self.auto_login;
+            }
+            Hit::Startup => {
+                windows_tools::set_startup(!self.startup)?;
+                self.startup = !self.startup;
+            }
+            Hit::CloseTray => {
+                let file = path()
+                    .ok_or_else(|| anyhow::anyhow!("Local settings folder unavailable"))?
+                    .with_file_name("close-to-tray");
+                if self.close_tray {
+                    std::fs::remove_file(file)?
+                } else {
+                    std::fs::write(file, b"on")?
+                }
+                self.close_tray = !self.close_tray;
             }
             Hit::AutoOutput => {
                 let file = path()
@@ -2261,6 +2441,22 @@ impl App {
     }
     fn click(&mut self, h: HWND, k: Hit, v: f64) {
         self.zones.clear();
+        if k == Hit::Play && self.recovery.down && self.studio.remote.is_none() {
+            if self.recovery.task.is_none() {
+                self.recovery.wait.retry_now(Instant::now());
+            }
+            self.now.status = "Reconnecting";
+            if !self.now.uri.is_empty() {
+                self.recovery.resume = Some((self.now.uri.clone(), self.now.elapsed()));
+            }
+            self.error = "Reconnecting to Soloist…".into();
+            invalidate(h);
+            return;
+        }
+        if matches!(k, Hit::Play | Hit::Row(_) | Hit::PlayAll | Hit::Choose(_)) {
+            self.recovery.resume = None;
+            self.recovery.seek = None;
+        }
         let mode = match k {
             Hit::Shuffle => Some((0, !self.shuffled())),
             Hit::Repeat => Some((1, !self.repeating())),
@@ -2437,9 +2633,33 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: usize, lp: isize) -> isize
         if msg == windows_tools::HIDE {
             if windows_tools::tray(h, true) {
                 ShowWindow(h, SW_HIDE);
+                windows_tools::sleep(h);
             } else {
                 ShowWindow(h, SW_MINIMIZE);
             }
+            return 0;
+        }
+        if msg == windows_tools::SHOW {
+            windows_tools::restore(h);
+            return 0;
+        }
+        // Explorer may not be ready for icons this early in a Windows start.
+        if msg == WM_TIMER && wp == 3 {
+            if IsWindowVisible(h) != 0 || windows_tools::tray(h, true) {
+                KillTimer(h, 3);
+            }
+            return 0;
+        }
+        // Only the close button and Alt+F4. Quit, updates and sign-out still exit.
+        if msg == WM_SYSCOMMAND
+            && wp & 0xfff0 == SC_CLOSE as usize
+            && APP.with(|c| {
+                c.try_borrow()
+                    .ok()
+                    .is_some_and(|v| v.as_ref().is_some_and(|a| a.close_tray && a.live.is_some()))
+            })
+        {
+            PostMessageW(h, windows_tools::HIDE, 0, 0);
             return 0;
         }
         if msg == windows_tools::TRAY {
@@ -2491,7 +2711,10 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: usize, lp: isize) -> isize
             return 0;
         }
         if msg > 0 && msg == TASKBAR.get() && IsWindowVisible(h) == 0 {
-            windows_tools::restore(h);
+            // Explorer restarted. Put the icon back, or show the window if that fails.
+            if !windows_tools::tray(h, true) {
+                windows_tools::restore(h);
+            }
             return 0;
         }
         if msg == WM_GETMINMAXINFO {
@@ -2665,6 +2888,19 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: usize, lp: isize) -> isize
     }
 }
 pub fn run() -> anyhow::Result<()> {
+    let class = w!("DialtoneDesktop");
+    let background = std::env::args_os().any(|arg| arg == "--background");
+    // One copy at a time: a second launch brings back the first, even from the tray.
+    unsafe {
+        let other = FindWindowW(class, null());
+        if !other.is_null() {
+            if !background {
+                AllowSetForegroundWindow(u32::MAX);
+                PostMessageW(other, windows_tools::SHOW, 0, 0);
+            }
+            return Ok(());
+        }
+    }
     let _graphics = smooth::Graphics::start()?;
     auth::GUI.store(true, std::sync::atomic::Ordering::Relaxed);
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -2672,6 +2908,7 @@ pub fn run() -> anyhow::Result<()> {
         .enable_all()
         .build()?;
     let mut app = App::new(runtime);
+    app.background = background;
     unsafe {
         TASKBAR.set(RegisterWindowMessageW(w!("TaskbarCreated")));
         if let Some(index) = path()
@@ -2682,7 +2919,6 @@ pub fn run() -> anyhow::Result<()> {
             THEME.set(index);
         }
         let inst = GetModuleHandleW(null());
-        let class = w!("DialtoneDesktop");
         let wc = WNDCLASSW {
             hIcon: LoadIconW(inst, 101usize as *const u16),
             lpfnWndProc: Some(proc),
@@ -2774,8 +3010,15 @@ pub fn run() -> anyhow::Result<()> {
         }
         let connecting = app.joining.is_some();
         APP.with(|c| c.replace(Some(app)));
-        ShowWindow(h, SW_SHOW);
-        SetTimer(h, 1, 250, None);
+        if background {
+            if !windows_tools::tray(h, true) {
+                SetTimer(h, 3, 2000, None);
+            }
+            windows_tools::sleep(h);
+        } else {
+            ShowWindow(h, SW_SHOW);
+            SetTimer(h, 1, 250, None);
+        }
         SetFocus(if connecting { h } else { edit });
         let mut msg: MSG = zeroed();
         loop {
