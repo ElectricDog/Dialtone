@@ -3,7 +3,7 @@ use crate::{Error, Result};
 use std::env;
 
 pub const REDIRECT: &str = "http://127.0.0.1:8888/callback";
-pub const SCOPES: &str = "user-top-read user-read-recently-played user-library-modify user-library-read playlist-read-private playlist-read-collaborative user-read-playback-state user-read-currently-playing";
+pub const SCOPES: &str = "playlist-modify-private playlist-modify-public user-modify-playback-state user-top-read user-read-recently-played user-library-modify user-library-read playlist-read-private playlist-read-collaborative user-read-playback-state user-read-currently-playing";
 pub struct Config {
     pub client_id: String,
 

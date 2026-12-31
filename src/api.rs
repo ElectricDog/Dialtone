@@ -1,3 +1,4 @@
+pub mod control;
 use crate::{
     Error, Result,
     auth::Auth,
@@ -189,6 +190,12 @@ impl Item {
             album.uri.as_deref()?,
             self.cover(),
         ))
+    }
+    pub fn credits(&self) -> Vec<Detail> {
+        self.artists
+            .iter()
+            .filter_map(|a| Some(Detail::new(&a.name, a.uri.as_deref()?, None)))
+            .collect()
     }
     pub fn artist_detail(&self) -> Option<Detail> {
         let a = self.artists.first()?;
@@ -389,7 +396,7 @@ impl Api {
             }
             if r.status() == StatusCode::NO_CONTENT {
                 return Err(Error::Message(
-                    "Start a track, then press r to refresh the queue.",
+                    "No active playback. Start a track and refresh.",
                 ));
             }
             if r.status() == StatusCode::BAD_REQUEST {
@@ -810,24 +817,33 @@ impl Api {
         tx: mpsc::Sender<(Request, Result<Listing>)>,
         mut actions: mpsc::Receiver<(String, Option<bool>)>,
         saved: mpsc::Sender<(String, bool, Result<bool>)>,
+        mut commands: mpsc::Receiver<control::Task>,
     ) {
         let mut previous = None;
         rx.mark_changed();
         loop {
             tokio::select! {
-                       changed=rx.changed()=>{if changed.is_err(){break}
-                           let req = rx.borrow_and_update().clone();
-                           if previous.as_ref()==Some(&req){self.recent_page=None;self.rankings.clear();}
-            previous=Some(req.clone());
-            let result = self.browse(&req).await;
-                           if tx.send((req, result)).await.is_err(){break}
-                       }
-                       msg=actions.recv()=>{
-                       let Some((uri,action))=msg else{break};
-                       let result=self.library(&uri,action).await;
-                       if saved.send((uri,action.is_some(),result)).await.is_err(){break}
-                       }
-                       }
+                task = commands.recv() => {
+                    let Some((cmd,reply)) = task else {break};
+                    if !reply.is_closed(){let _=reply.send(self.control(cmd).await);}
+                }
+                changed = rx.changed() => {
+                    if changed.is_err(){break}
+                    let req=rx.borrow_and_update().clone();
+                    if previous.as_ref()==Some(&req) {
+                        self.recent_page=None;
+                        self.rankings.clear();
+                    }
+                    previous=Some(req.clone());
+                    let result=self.browse(&req).await;
+                    if tx.send((req,result)).await.is_err(){break}
+                }
+                msg = actions.recv() => {
+                    let Some((uri,action))=msg else{break};
+                    let result=self.library(&uri,action).await;
+                    if saved.send((uri,action.is_some(),result)).await.is_err(){break}
+                }
+            }
         }
     }
 }

@@ -181,6 +181,25 @@ pub fn context(h: HWND, x: i32, y: i32) {
                 a.now.by.clone(),
                 a.now.artist_detail.clone(),
                 a.now.album_detail.clone(),
+                a.now.credits.clone(),
+                None,
+            ));
+        }
+        if let View::Open(d, _) = &a.req.view
+            && d.is_artist()
+            && y >= 70
+            && y < 180
+            && x > 260
+            && !a.studio.open()
+        {
+            return Some((
+                d.uri.clone(),
+                d.name.clone(),
+                String::new(),
+                None,
+                None,
+                vec![d.clone()],
+                None,
             ));
         }
         let (_, zone) = a.hit(x, y)?;
@@ -195,9 +214,18 @@ pub fn context(h: HWND, x: i32, y: i32) {
             t.artist(),
             t.artist_detail(),
             t.album_detail(),
+            if t.uri.starts_with("spotify:artist:") {
+                vec![t.detail()]
+            } else {
+                t.credits()
+            },
+            match &a.req.view {
+                View::Open(d, _) if d.uri.starts_with("spotify:playlist:") => Some(d.clone()),
+                _ => None,
+            },
         ))
     });
-    let Some((uri, title, by, artist, album)) = snapshot else {
+    let Some((uri, title, by, artist, album, credits, list)) = snapshot else {
         return;
     };
     let Some(url) = crate::interactions::share_url(&uri) else {
@@ -205,7 +233,11 @@ pub fn context(h: HWND, x: i32, y: i32) {
     };
     let mut rows = vec![];
     if uri.starts_with("spotify:track:") {
-        rows.push((1, "Add to queue"))
+        rows.push((1, "Add to queue"));
+        rows.push((8, "Add to playlist…"));
+        if list.is_some() {
+            rows.push((9, "Remove from this playlist…"))
+        }
     }
     if artist.is_some() {
         rows.push((2, "Go to artist"))
@@ -221,8 +253,49 @@ pub fn context(h: HWND, x: i32, y: i32) {
         rows.push((6, "Copy artists"))
     }
     rows.push((7, "Open in Spotify"));
+    let labels = APP.with(|c| {
+        let guard = c.borrow();
+        credits
+            .iter()
+            .map(|d| {
+                format!(
+                    "{}   ·   {}",
+                    if guard
+                        .as_ref()
+                        .is_some_and(|a| a.studio.blocked.contains_key(&d.uri))
+                    {
+                        "Allow this artist"
+                    } else {
+                        "Don’t play this artist"
+                    },
+                    d.name.replace('&', "&&")
+                )
+            })
+            .collect::<Vec<_>>()
+    });
+    if !labels.is_empty() {
+        rows.push((0, ""))
+    }
+    for (i, label) in labels.iter().enumerate() {
+        rows.push((100 + i, label.as_str()))
+    }
     let choice = menu(h, &rows);
-    if matches!(choice, 2 | 3) && APP.with(|c| c.borrow().as_ref().is_some_and(|a| a.mini)) {
+    if choice == 9
+        && unsafe {
+            MessageBoxW(
+                h,
+                wide(&format!(
+                    "Remove every copy of “{title}” from this playlist?"
+                ))
+                .as_ptr(),
+                w!("Dialtone"),
+                MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION,
+            )
+        } != IDYES
+    {
+        return;
+    }
+    if matches!(choice, 2 | 3 | 8) && APP.with(|c| c.borrow().as_ref().is_some_and(|a| a.mini)) {
         switch(h);
     }
     if choice == 0 {
@@ -234,11 +307,33 @@ pub fn context(h: HWND, x: i32, y: i32) {
         let result = (|| -> anyhow::Result<()> {
             match choice {
                 1 => {
-                    if let Some(s) = &a.live {
-                        s.engine.control.add(&uri)?
+                    anyhow::ensure!(!a.studio.muted(&credits), "This artist is blocked");
+                    a.enqueue(&uri)?
+                }
+                8 => {
+                    a.set_panel(h, Panel::Closed)?;
+                    a.studio.adding = Some(uri);
+                    a.studio.naming = None;
+                    a.navigate(View::Playlists)
+                }
+                9 => {
+                    if let Some(d) = list {
+                        a.send_op(Command::Remove(d, uri))?
+                    }
+                }
+                v if v >= 100 => {
+                    if let Some(d) = credits.get((v - 100) as usize) {
+                        a.studio.toggle(d)?;
+                        a.error = if a.studio.blocked.contains_key(&d.uri) {
+                            "Blocked in Dialtone"
+                        } else {
+                            "Artist allowed"
+                        }
+                        .into();
                     }
                 }
                 2 | 3 => {
+                    a.set_panel(h, Panel::Closed)?;
                     if let Some(d) = if choice == 2 { artist } else { album } {
                         a.navigate(View::Open(d, ArtistTab::Releases))
                     }

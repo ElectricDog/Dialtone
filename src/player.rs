@@ -19,6 +19,7 @@ use tokio_tungstenite::{WebSocketStream, client_async, tungstenite::Message};
 
 #[derive(Clone)]
 pub struct Now {
+    pub credits: Vec<crate::api::Detail>,
     pub artist_detail: Option<crate::api::Detail>,
     pub album_detail: Option<crate::api::Detail>,
     pub name: String,
@@ -47,6 +48,7 @@ impl Default for Now {
             album: String::new(),
             uri: String::new(),
             device: "Dialtone".into(),
+            credits: vec![],
             artist_detail: None,
             album_detail: None,
             quality: "Automatic".into(),
@@ -65,6 +67,47 @@ impl Default for Now {
     }
 }
 impl Now {
+    pub fn web(v: &Value, id: &str) -> Result<Self> {
+        if v["device"]["id"].as_str() != Some(id) {
+            return Err(Error::Message(
+                "Playback moved. Choose the active device in Outputs.",
+            ));
+        }
+        let mut n = Self {
+            device: v["device"]["name"]
+                .as_str()
+                .unwrap_or("Spotify Connect")
+                .to_owned(),
+            paired: true,
+            active: true,
+            quality: "Spotify Connect".into(),
+            volume: ((v["device"]["volume_percent"].as_u64().unwrap_or(0).min(100) * 65535) / 100)
+                as u16,
+            shuffle: v["shuffle_state"] == true,
+            repeat: matches!(v["repeat_state"].as_str(), Some("context" | "track")),
+            position: v["progress_ms"].as_u64().unwrap_or_default() as u32,
+            ..Default::default()
+        };
+        n.status = if v["is_playing"] == true {
+            n.speed = 1.;
+            "Playing"
+        } else {
+            "Paused"
+        };
+        if !v["item"].is_null() {
+            let t: Item = serde_json::from_value(v["item"].clone())?;
+            n.credits = t.credits();
+            n.cover = t.cover().map(str::to_owned);
+            n.artist_detail = t.artist_detail();
+            n.album_detail = t.album_detail();
+            n.by = t.artist();
+            n.album = t.album().to_owned();
+            n.name = t.name;
+            n.uri = t.uri;
+            n.duration = t.duration_ms.unwrap_or_default();
+        }
+        Ok(n)
+    }
     pub fn elapsed(&self) -> u32 {
         let delta = if self.status == "Playing" {
             (self.at.elapsed().as_secs_f64() * 1000. * self.speed) as u32
@@ -103,6 +146,7 @@ impl Now {
                 self.duration = 0;
             }
             self.cover = t.cover().map(str::to_owned);
+            self.credits = t.credits();
             self.artist_detail = t.artist_detail();
             self.album_detail = t.album_detail();
             self.by = t.artist();
@@ -488,6 +532,17 @@ impl Engine {
 mod tests {
     use super::*;
     use tokio::net::TcpListener;
+    #[test]
+    fn connect_metadata_and_changed_device() -> Result<()> {
+        let v = json!({"device":{"name":"Kitchen","id":"one","volume_percent":40},"progress_ms":1234,"is_playing":false,"item":{"name":"Fixture","uri":"spotify:track:t","duration_ms":32000,"artists":[{"name":"A","uri":"spotify:artist:a"},{"name":"B","uri":"spotify:artist:b"}],"album":{"name":"Album"}}});
+        assert!(Now::web(&v, "two").is_err());
+        let n = Now::web(&v, "one")?;
+        assert_eq!(n.elapsed(), 1234);
+        assert_eq!(n.device, "Kitchen");
+        assert_eq!(n.credits.len(), 2);
+        assert_eq!(n.volume, 26214);
+        Ok(())
+    }
     #[test]
     fn activation_and_volume_events() {
         let mut n = Now::default();

@@ -31,3 +31,4 @@ impl From<reqwest::Error> for Error {
     }
 }
 pub mod art;
+pub mod music;

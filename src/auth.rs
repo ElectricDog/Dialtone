@@ -275,7 +275,7 @@ impl Auth {
         id: &str,
     ) -> Result<Self> {
         let mut auth = Self {
-            key: format!("studio-12-{}", cfg.client_id),
+            key: format!("studio-16-{}", cfg.client_id),
             token_url: "https://accounts.spotify.com/api/token".into(),
             id: id.to_owned(),
             persist: !cfg.ephemeral,

@@ -12,6 +12,17 @@ From 1.5.0 onward, choose **Check for updates** on the sign-in screen or in Sett
 
 The updater checks the public ElectricDog/Dialtone repository ID and stable release tag, downloads Dialtone.exe over HTTPS, and checks its size and GitHub-provided SHA-256 digest before installation. It requires no GitHub token or Spotify sign-in. The previous executable stays in the same folder with a backup name. If necessary, close Dialtone and restore the backup by renaming it Dialtone.exe. Updates do not replace Soloist or the documentation. Builds are unsigned. The digest checks download integrity and is not a publisher signature. Keep antivirus protection enabled.
 
+## New in 1.6.0
+
+Approve the Spotify browser prompt once after upgrading. The new permissions cover playback control and editing playlists. Keep your existing Soloist installation.
+
+- **Lyrics** follows playback and seeking. Allow lookup for this session to send the track name, artist, album and duration to [LRCLIB](https://lrclib.net) while the panel is visible. No Spotify credentials are shared. Some recordings have no timed match.
+- **Visuals** switches between Spectrum and Mirror. The WASAPI meter analyzes the first channel of the default Windows output locally. It includes other apps and needs a shared floating-point mix. Remote-only playback and protected audio may produce silence. Close the panel to stop capture. Reopen it after changing sound devices.
+- **Playlists → New playlist** creates a private playlist. Type the name above and press Enter. Use **Rename** inside a playlist. Right-click a song to add it to a playlist, or remove it from the open playlist. Removing by track URI can remove all copies. Spotify controls editing rights.
+- **Queue** lets you drag song titles into a new order or click − to remove a row. Turn shuffle off and click **Play order** to start the edited list immediately from the first song on your active device. This starts a playback context. Spotify may still prioritize manually queued songs. **Reset** or leaving Queue discards the draft. Spotify does not expose a direct live queue reorder endpoint.
+- **Outputs** or **D** opens the Connect picker. Select Dialtone for local playback, or a controllable device reported by Spotify. Transfers require a compatible account and device. Remote status refreshes about every four seconds. Soloist remains required for startup. Local quality settings affect Soloist only.
+- Right-click an artist card, artist header, song or the playing track and choose **Don’t play this artist**. Select a specific artist on collaborations. Reverse it in **Settings → Blocked** or from the same menu. Dialtone saves IDs and names in `%LOCALAPPDATA%/Dialtone/blocked-artists.json` on this PC. While running, it skips matching credits on the selected output. Missing artist IDs, skipped-track limits or device restrictions may prevent skipping. You may hear the start of a song. Repeated skips can pause playback. Your Spotify account block list stays unchanged.
+
 ## Publishing a release
 
 The Windows release workflow runs when Cargo.toml changes on main. For a new release, increase the stable package version, update Cargo.lock and push both with the tested changes. Actions runs the tests, builds Windows x64, then publishes Dialtone.exe and Dialtone-Windows-x64.zip. Do not reuse a published version tag.
@@ -44,7 +55,7 @@ Normalization, starting volume and exclusive mode save in %LOCALAPPDATA%/Dialton
 
 ## Output and controls
 
-After pairing, click Use Dialtone next to the heart or press D. To activate this computer each time the app starts, open Settings and turn on Use Dialtone on startup. This preference takes effect immediately and is saved locally. It can interrupt playback on another device. It changes the active Spotify Connect receiver. Windows still selects the physical speakers or headphones.
+After pairing, press D and select Dialtone. To activate this computer each time the app starts, open Settings and turn on Use Dialtone on startup. This preference takes effect immediately and is saved locally. It can interrupt playback on another device. It changes the active Spotify Connect receiver. Windows still selects the physical speakers or headphones.
 
 Click the speaker or press M to mute and restore. After you release the volume slider, the chosen value stays visible until Soloist confirms it, an error arrives or three seconds pass. The heart saves or removes the playing song from Liked songs. Backspace goes back when the search box is unfocused.
 
@@ -62,12 +73,12 @@ If no running instance is found, Dialtone launches Soloist in the background and
 
     .\soloist.exe --device-name "Dialtone" --ws 127.0.0.1:0
 
-Keep the control socket on loopback. Any local process with access to that socket can send commands. If an old session blocks startup, close other instances and run the command above. Use Settings to read errors. If Spotify rejects a playlist, its contents may be unavailable through your app's API access. Try a playlist you own. Play all sends the collection URI directly to Soloist.
+Keep the control socket on loopback. Any local process with access to that socket can send commands. If an old session blocks startup, close other instances and run the command above. Use Settings to read errors. If Spotify rejects a playlist, its contents may be unavailable through your app's API access. Try a playlist you own. Play all sends the collection URI to the selected player.
 
 ## Explore
 
 - Search and press Enter, then pick Songs, Artists, Albums or Playlists. Click an artist for releases or matching songs. Songs uses search filtered by artist ID, so results can be incomplete. Back returns to the previous view and page.
-- Click an album or playlist cover to open it. Click a song title to play that URI, an artist or album name to browse when linked, or + to queue the track. Play all starts the album or playlist as a collection. Play queue shows up to 20 upcoming items.
+- Click an album or playlist cover to open it. Click a song title to play that URI, an artist or album name to browse when linked, or + to queue the track. Play all starts the album or playlist as a collection. Queue shows upcoming items reported by the player.
 - Space toggles playback. N and P skip. Left and right seek. Up and down adjust volume. Slash focuses search. J and K move selection. Enter opens it. Drag the timeline or volume slider. The buttons beside previous and next toggle shuffle and collection repeat.
 - The RAM display measures Dialtone alone. Artwork loads off the UI thread. The 32-entry thumbnail cache uses up to 3.125 MiB of pixel storage, excluding temporary decoding buffers, queued images and other app memory.
 
@@ -82,4 +93,30 @@ Rename target/release/desktop.exe to Dialtone.exe. The native Win32 UI uses GDI 
 
 Optional environment variables include SPOTIFY_CLIENT_ID for prefilling setup, DIALTONE_SOLOIST_DATA for a custom Soloist data directory, and DIALTONE_MEMORY=1 for a memory-only Web API session. By default the OAuth refresh token uses the OS credential store. Dialtone passes a newly entered Soloist key to the adjacent executable via standard input. Soloist manages its own storage.
 
-OAuth scopes requested are user-top-read, user-read-recently-played, user-library-modify, user-library-read, playlist-read-private, playlist-read-collaborative, user-read-playback-state and user-read-currently-playing.
+OAuth scopes requested are playlist-modify-private, playlist-modify-public, user-modify-playback-state, user-top-read, user-read-recently-played, user-library-modify, user-library-read, playlist-read-private, playlist-read-collaborative, user-read-playback-state and user-read-currently-playing.
+
+## Additional third-party notice
+
+Windows audio bindings and supporting crates from [windows-rs](https://github.com/microsoft/windows-rs) are used under the following license.
+
+    MIT License
+
+    Copyright (c) Microsoft Corporation.
+
+    Permission is hereby granted, free of charge, to any person obtaining a copy
+    of this software and associated documentation files (the "Software"), to deal
+    in the Software without restriction, including without limitation the rights
+    to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+    copies of the Software, and to permit persons to whom the Software is
+    furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in all
+    copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+    SOFTWARE

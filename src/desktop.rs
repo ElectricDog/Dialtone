@@ -1,7 +1,13 @@
 // Window handles and all GDI objects stay on the creating thread.
 // The only unsafe operations are Win32 calls and the OS-provided window messages.
+#[path = "audio_meter.rs"]
+mod audio_meter;
 #[path = "smooth.rs"]
 mod smooth;
+#[path = "studio.rs"]
+mod studio;
+use dialtone::api::control::Command;
+use studio::Panel;
 #[path = "windows_tools.rs"]
 mod windows_tools;
 use dialtone::{
@@ -146,6 +152,13 @@ impl Drop for Fonts {
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Hit {
+    Panel(Panel),
+    Consent,
+    Choose(usize),
+    Page(bool),
+    NameList,
+    Cancel,
+    Order,
     Update,
     Mini,
     Pin,
@@ -349,6 +362,7 @@ impl Paint<'_> {
     }
 }
 struct Session {
+    commands: mpsc::Sender<dialtone::api::control::Task>,
     actions: mpsc::Sender<(String, Option<bool>)>,
     saved: mpsc::Receiver<(String, bool, dialtone::Result<bool>)>,
     engine: Engine,
@@ -357,6 +371,7 @@ struct Session {
     worker: tokio::task::JoinHandle<()>,
 }
 struct App {
+    studio: studio::Studio,
     updater: dialtone::update::Updater,
     restart: Option<dialtone::update::Staged>,
     update_note: String,
@@ -404,6 +419,7 @@ thread_local! {static APP:RefCell<Option<App>>=const{RefCell::new(None)};}
 impl App {
     fn new(runtime: Runtime) -> Self {
         Self {
+            studio: studio::Studio::new(),
             mini: false,
             pinned: false,
             restore: None,
@@ -481,7 +497,7 @@ impl App {
             let (x, y, w) = if self.live.is_none() {
                 (self.width / 2 - 198, self.height / 2 - 77, 396)
             } else {
-                (309, 24, self.width - 495)
+                (309, 24, self.width - 674)
             };
             MoveWindow(
                 self.secret,
@@ -502,7 +518,7 @@ impl App {
             MoveWindow(self.edit, x, y, w, 24, 1);
             ShowWindow(
                 self.edit,
-                if self.info || self.joining.is_some() {
+                if self.studio.open() || self.info || self.joining.is_some() {
                     SW_HIDE
                 } else {
                     SW_SHOWNA
@@ -562,6 +578,14 @@ impl App {
         self.fetch(view, 0)
     }
     fn fetch(&mut self, view: View, offset: usize) {
+        self.studio.drag = None;
+        self.studio.draft = false;
+        if self.req.view != view {
+            self.studio.naming = None
+        }
+        if view != View::Playlists {
+            self.studio.adding = None
+        }
         let req = Request { view, offset };
         if self.req != req {
             self.rows = Listing::default();
@@ -576,6 +600,13 @@ impl App {
         if let Some(s) = &self.live {
             if req.view == View::Queue {
                 self.busy = false;
+                if self.studio.remote.is_some() {
+                    self.rows.rows.clear();
+                    if let Err(e) = self.send_op(Command::Queue) {
+                        self.error = e.to_string()
+                    }
+                    return;
+                }
                 self.rows.rows = s.engine.queue.borrow().clone();
                 if let Err(e) = s.engine.control.queue() {
                     self.error = e.to_string();
@@ -605,9 +636,13 @@ impl App {
                     let (tx, updates) = mpsc::channel(1);
                     let (actions, requests) = mpsc::channel(8);
                     let (results, saved) = mpsc::channel(8);
-                    let worker = self.runtime.spawn(api.serve(rx, tx, requests, results));
+                    let (commands, cmdrx) = mpsc::channel(16);
+                    let worker = self
+                        .runtime
+                        .spawn(api.serve(rx, tx, requests, results, cmdrx));
                     self.now = engine.now.borrow().clone();
                     self.live = Some(Session {
+                        commands,
                         actions,
                         saved,
                         engine,
@@ -633,13 +668,15 @@ impl App {
             dirty = true;
         }
         if let Some(s) = &mut self.live {
-            if let Err(e) = s.engine.check() {
+            if self.studio.remote.is_none()
+                && let Err(e) = s.engine.check()
+            {
                 if self.error.is_empty() {
                     self.error = e.to_string();
                     dirty = true;
                 }
             }
-            if s.engine.now.has_changed().unwrap_or(false) {
+            if self.studio.remote.is_none() && s.engine.now.has_changed().unwrap_or(false) {
                 let n = s.engine.now.borrow_and_update().clone();
 
                 if n.cover != self.now.cover {
@@ -661,7 +698,7 @@ impl App {
                 }
                 self.now = n;
             }
-            if s.engine.diagnostic.has_changed().unwrap_or(false) {
+            if self.studio.remote.is_none() && s.engine.diagnostic.has_changed().unwrap_or(false) {
                 let report = s.engine.diagnostic.borrow_and_update();
                 self.report = report.summary();
                 if !self.report.is_empty() {
@@ -687,7 +724,12 @@ impl App {
                     Err(e) => self.error = e.to_string(),
                 }
             }
-            if self.req.view == View::Queue && s.engine.queue.has_changed().unwrap_or(false) {
+            if self.req.view == View::Queue
+                && self.studio.remote.is_none()
+                && !self.studio.draft
+                && self.studio.drag.is_none()
+                && s.engine.queue.has_changed().unwrap_or(false)
+            {
                 self.rows.rows = s.engine.queue.borrow_and_update().clone();
                 self.scroll = self
                     .scroll
@@ -698,7 +740,11 @@ impl App {
         }
         let mut refresh_likes = false;
         if let Some(s) = &mut self.live {
-            if self.auto_output && self.now.paired && !self.activated_once {
+            if self.studio.remote.is_none()
+                && self.auto_output
+                && self.now.paired
+                && !self.activated_once
+            {
                 self.activated_once = true;
                 if !self.now.active
                     && let Err(e) = s.engine.control.activate()
@@ -751,6 +797,7 @@ impl App {
             self.ram = reading;
             self.memory_at = Instant::now();
         }
+        dirty |= self.studio_tick(window);
         if self.art_dirty || dirty {
             let mut urls = Vec::new();
             urls.extend(self.now.cover.iter().cloned());
@@ -917,7 +964,16 @@ impl App {
             );
             return;
         }
-        if !only_bar {
+        if self.studio.open() && !only_bar {
+            self.studio.draw(&mut p, n, w, y);
+            p.text(
+                rect(25, y - 33, w - 50, 28),
+                &self.error,
+                SMALL,
+                GOLD,
+                DT_CENTER,
+            );
+        } else if !only_bar {
             p.fill(rect(0, 0, w, h), BG, 0);
             if self.live.is_none() {
                 let x = w / 2 - 214;
@@ -1062,12 +1118,30 @@ impl App {
                     false,
                 )
             }
-            p.fill(rect(265, 15, w - 435, 41), BOX, 20);
+            p.fill(rect(265, 15, w - 614, 41), BOX, 20);
+            p.button(
+                rect(end - 307, 16, 80, 39),
+                Hit::Panel(Panel::Lyrics),
+                "Lyrics",
+                TEXT,
+                false,
+            );
+            p.button(
+                rect(end - 220, 16, 82, 39),
+                Hit::Panel(Panel::Bars),
+                "Visuals",
+                TEXT,
+                false,
+            );
             p.text(rect(272, 15, 36, 41), "\u{e721}", ICON, PALE, DT_CENTER);
             p.button(
                 rect(end - 130, 16, 85, 39),
                 Hit::Search,
-                "Search",
+                match self.studio.naming {
+                    Some(Some(_)) => "Rename",
+                    Some(None) => "Create",
+                    None => "Search",
+                },
                 BOLD,
                 true,
             );
@@ -1283,6 +1357,74 @@ impl App {
                             );
                         }
                     }
+                    View::Queue => {
+                        p.button(
+                            rect(left, 145, 112, 33),
+                            Hit::Order,
+                            "Play order",
+                            BOLD,
+                            true,
+                        );
+                        p.button(
+                            rect(left + 122, 145, 85, 33),
+                            Hit::Refresh,
+                            "Reset",
+                            TEXT,
+                            false,
+                        );
+                        p.text(
+                            rect(left + 220, 145, end - left - 225, 33),
+                            if self.studio.draft {
+                                "Edited order   ·   Starts at #1"
+                            } else {
+                                "Drag songs to reorder"
+                            },
+                            SMALL,
+                            PALE,
+                            0,
+                        );
+                    }
+                    View::Playlists => {
+                        if self.studio.adding.is_some() || self.studio.naming.is_some() {
+                            p.button(rect(left, 145, 91, 33), Hit::Cancel, "Cancel", TEXT, false);
+                            p.text(
+                                rect(left + 105, 145, end - left - 110, 33),
+                                if self.studio.adding.is_some() {
+                                    "Select a playlist to add this song"
+                                } else {
+                                    "Enter a playlist name in the search box"
+                                },
+                                TEXT,
+                                FG,
+                                0,
+                            )
+                        } else {
+                            p.button(
+                                rect(left, 145, 137, 33),
+                                Hit::NameList,
+                                "New playlist",
+                                BOLD,
+                                true,
+                            );
+                        }
+                    }
+                    View::Open(d, _) if d.uri.starts_with("spotify:playlist:") => {
+                        p.button(
+                            rect(left, 145, 110, 33),
+                            Hit::PlayAll,
+                            "Play all",
+                            BOLD,
+                            true,
+                        );
+                        let naming = self.studio.naming.is_some();
+                        p.button(
+                            rect(left + 120, 145, 104, 33),
+                            if naming { Hit::Cancel } else { Hit::NameList },
+                            if naming { "Cancel" } else { "Rename" },
+                            TEXT,
+                            false,
+                        );
+                    }
                     View::Open(..) => p.button(
                         rect(left, 145, 120, 33),
                         Hit::PlayAll,
@@ -1296,8 +1438,7 @@ impl App {
                             View::TopArtists => "Your most played artists",
                             View::TopSongs => "Your most played songs",
                             View::Recent => "Your last 50 songs",
-                            View::Queue => "Upcoming songs on your Soloist device",
-                            View::Playlists => "Open a playlist to explore its songs",
+
                             View::Albums => "Your saved albums",
                             _ => "Your favorites, ready to play",
                         },
@@ -1395,6 +1536,9 @@ impl App {
                             );
                         }
                         p.zones.push((r, Hit::Row(i)));
+                        if self.studio.drag.is_some_and(|(_, to)| to == i) {
+                            p.fill(rect(start, t, end - start, 3), accent_color(), 0)
+                        }
                         p.artwork(rect(start + 9, t + 6, 42, 42), image, &item.name, false);
                         p.text(
                             rect(start + 65, t + 3, col - start - 80, 25),
@@ -1444,7 +1588,7 @@ impl App {
                             p.button(
                                 rect(end - 48, t + 10, 35, 34),
                                 Hit::Add(i),
-                                "+",
+                                if *view == View::Queue { "−" } else { "+" },
                                 BOLD,
                                 false,
                             );
@@ -1492,6 +1636,8 @@ impl App {
             }
             let note = if !self.error.is_empty() {
                 &self.error
+            } else if *view == View::Queue {
+                "Play order starts a new list   ·   Reset reloads Spotify’s queue"
             } else if !n.paired {
                 "Select Dialtone in Spotify’s device picker to pair."
             } else if self.busy {
@@ -1603,10 +1749,12 @@ impl App {
         p.button(
             rect(w - 204, y + 62, 126, 31),
             Hit::Output,
-            if !n.paired {
+            if self.studio.remote.is_some() {
+                &n.device
+            } else if !n.paired {
                 "Pair Dialtone"
             } else if n.active {
-                "●  Dialtone"
+                "Outputs  ▾"
             } else {
                 "Use Dialtone"
             },
@@ -1642,9 +1790,16 @@ impl App {
             let t = h / 2 - 250;
             p.fill(rect(x - 1, t - 1, 580, 502), LINE, 20);
             p.fill(rect(x, t, 578, 500), SIDE, 20);
-            p.text(rect(x + 24, t + 14, 184, 42), "Settings", TITLE, FG, 0);
+            p.text(rect(x + 16, t + 14, 116, 42), "Settings", TITLE, FG, 0);
+            p.button(
+                rect(x + 135, t + 16, 93, 36),
+                Hit::Panel(Panel::Blocked),
+                "Blocked",
+                SMALL,
+                false,
+            );
             p.text(
-                rect(x + 203, t + 14, 100, 42),
+                rect(x + 229, t + 14, 90, 42),
                 concat!("v", env!("CARGO_PKG_VERSION")),
                 SMALL,
                 PALE,
@@ -1782,6 +1937,9 @@ impl App {
         }
     }
     fn action(&mut self, hwnd: HWND, hit: Hit, v: f64) -> anyhow::Result<()> {
+        if self.studio_action(hwnd, hit, v)? {
+            return Ok(());
+        }
         if hit != Hit::Update {
             self.update_note.clear();
         }
@@ -1951,20 +2109,12 @@ impl App {
                             } else {
                                 self.report.clear();
                                 self.error.clear();
-                                s.engine.load(
-                                    self.rows.rows.iter().map(|r| r.uri.clone()).collect(),
-                                    i,
-                                )?
+                                s.engine.load(vec![self.rows.rows[i].uri.clone()], 0)?
                             }
                         }
                         Hit::PlayAll => {
                             if let View::Open(d, _) = &self.req.view {
                                 s.engine.load(vec![d.uri.clone()], 0)?;
-                            }
-                        }
-                        Hit::Add(i) => {
-                            if let Some(item) = self.rows.rows.get(i) {
-                                sp.add(&item.uri)?;
                             }
                         }
                         Hit::Shuffle => sp.shuffle(!self.now.shuffle)?,
@@ -1986,15 +2136,6 @@ impl App {
                             let target = (v * 65535.).round() as u16;
                             sp.set_volume(target)?;
                             self.volume.set(target, Instant::now());
-                        }
-                        Hit::Output => {
-                            if !self.now.paired {
-                                self.info = true;
-                                self.layout(hwnd);
-                            } else if !self.now.active {
-                                sp.activate()?;
-                                self.error.clear();
-                            }
                         }
                         Hit::Favorite
                             if !self.saving && self.now.uri.starts_with("spotify:track:") =>
@@ -2030,6 +2171,15 @@ impl App {
             .copied()
     }
     fn key(&mut self, h: HWND, key: usize) {
+        if self.studio.open() {
+            if key == 27 {
+                self.click(h, Hit::Panel(Panel::Closed), 0.);
+                return;
+            }
+            if !matches!(key, 32 | 77 | 78 | 80 | 37..=40 | 68) {
+                return;
+            }
+        }
         if self.info {
             if key == 27 {
                 self.click(h, Hit::CloseInfo, 0.)
@@ -2264,10 +2414,18 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: usize, lp: isize) -> isize
                     }
                 }
                 WM_PAINT => app.paint(h),
+                WM_TIMER if wp == 2 => {
+                    if IsIconic(h) == 0 && IsWindowVisible(h) != 0 && !app.mini {
+                        invalidate(h)
+                    }
+                }
                 WM_TIMER => {
                     let full = app.tick(h);
                     if IsIconic(h) == 0 && IsWindowVisible(h) != 0 {
-                        if full || (app.mini && app.now.status == "Playing") {
+                        if full
+                            || app.studio.panel == Panel::Lyrics
+                            || (app.mini && app.now.status == "Playing")
+                        {
                             invalidate(h)
                         } else if app.now.status == "Playing" && !app.info {
                             if app.mini {
@@ -2277,6 +2435,22 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: usize, lp: isize) -> isize
                             }
                         }
                     }
+                }
+                WM_MOUSEMOVE if app.studio.drag.is_some() => {
+                    let pitch = app.geo().pitch;
+                    let count = app.rows.rows.len();
+                    if y < 208 {
+                        app.scroll = app.scroll.saturating_sub(1)
+                    }
+                    if y >= 208 + app.visible as i32 * pitch {
+                        app.scroll = (app.scroll + 1).min(count.saturating_sub(app.visible))
+                    }
+                    let to = (app.scroll + ((y - 208).max(0) / pitch) as usize)
+                        .min(count.saturating_sub(1));
+                    if let Some((_, dest)) = &mut app.studio.drag {
+                        *dest = to
+                    }
+                    invalidate(h);
                 }
                 WM_MOUSEMOVE => {
                     if matches!(app.drag, Some((Hit::Scroll, _, _))) {
@@ -2304,7 +2478,12 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: usize, lp: isize) -> isize
                 WM_LBUTTONDOWN => {
                     SetFocus(h);
                     if let Some((r, hit)) = app.hit(x, y) {
-                        if hit == Hit::Scroll {
+                        if let Hit::Row(i) = hit
+                            && app.req.view == View::Queue
+                        {
+                            app.studio.drag = Some((i, i));
+                            SetCapture(h);
+                        } else if hit == Hit::Scroll {
                             app.art_dirty = true;
                             app.scroll = app.geo().scroll_to(y, app.rows.rows.len());
                             app.drag = Some((hit, r, 0.));
@@ -2319,6 +2498,19 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: usize, lp: isize) -> isize
                         }
                     }
                 }
+                WM_LBUTTONUP if app.studio.drag.is_some() => {
+                    if let Some((from, to)) = app.studio.drag.take() {
+                        ReleaseCapture();
+                        if from == to {
+                            app.click(h, Hit::Row(from), 0.)
+                        } else if dialtone::music::reorder(&mut app.rows.rows, from, to) {
+                            app.studio.draft = true;
+                            app.selection = to;
+                            app.art_dirty = true;
+                            invalidate(h)
+                        }
+                    }
+                }
                 WM_LBUTTONUP => {
                     if let Some((hit, r, _)) = app.drag.take() {
                         ReleaseCapture();
@@ -2326,9 +2518,15 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: usize, lp: isize) -> isize
                     }
                 }
                 WM_CAPTURECHANGED => {
+                    app.studio.drag = None;
                     app.drag = None;
                 }
-                WM_MOUSEWHEEL if !app.mini && !app.info && app.req.view != View::Home => {
+                WM_MOUSEWHEEL
+                    if !app.studio.open()
+                        && !app.mini
+                        && !app.info
+                        && app.req.view != View::Home =>
+                {
                     app.art_dirty = true;
                     let delta = (wp >> 16) as i16;
                     let step = app.geo().cols.max(3) as isize;
