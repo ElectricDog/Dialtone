@@ -100,7 +100,7 @@ impl Api {
                         b = b.query(&[("device_id", dev)])
                     }
                     if body.is_null() {
-                        b.header(reqwest::header::CONTENT_LENGTH, "0").body("")
+                        crate::transport::empty(b)
                     } else {
                         b.json(&body)
                     }

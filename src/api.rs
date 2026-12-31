@@ -803,18 +803,17 @@ impl Api {
             let response = self
                 .gate
                 .send(true, || {
-                    self.client
-                        .request(
-                            if save {
-                                reqwest::Method::PUT
-                            } else {
-                                reqwest::Method::DELETE
-                            },
-                            "https://api.spotify.com/v1/me/library",
-                        )
-                        .query(&[("uris", uri)])
-                        .bearer_auth(token)
-                        .body("")
+                    let method = if save {
+                        reqwest::Method::PUT
+                    } else {
+                        reqwest::Method::DELETE
+                    };
+                    crate::transport::empty(
+                        self.client
+                            .request(method, "https://api.spotify.com/v1/me/library")
+                            .query(&[("uris", uri)])
+                            .bearer_auth(token),
+                    )
                 })
                 .await?;
             if response.status().is_success() {
