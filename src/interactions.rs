@@ -186,21 +186,22 @@ pub enum Sync {
     Expired,
 }
 /// A shuffle or repeat button. It shows the latest choice at once and never blocks another click.
-#[derive(Default)]
-pub struct Toggle {
-    pending: Option<(bool, Instant, bool)>,
+pub struct Toggle<T> {
+    pending: Option<(T, Instant, bool)>,
 }
-impl Toggle {
-    pub fn shown(&self, actual: bool) -> bool {
+impl<T> Default for Toggle<T> {
+    fn default() -> Self {
+        Self { pending: None }
+    }
+}
+impl<T: Copy + PartialEq> Toggle<T> {
+    pub fn shown(&self, actual: T) -> T {
         self.pending.map_or(actual, |p| p.0)
     }
-    pub fn set(&mut self, target: bool, now: Instant) {
+    pub fn set(&mut self, target: T, now: Instant) {
         self.pending = Some((target, now, false))
     }
-    pub fn cancel(&mut self) {
-        self.pending = None
-    }
-    pub fn sync(&mut self, actual: bool, now: Instant) -> Sync {
+    pub fn sync(&mut self, actual: T, now: Instant) -> Sync {
         let Some((target, since, queried)) = &mut self.pending else {
             return Sync::Idle;
         };
@@ -246,9 +247,6 @@ fn toggle_queries_once_then_reverts() {
     assert_eq!(t.sync(false, at(1250)), Sync::Idle);
     assert!(t.shown(false));
     assert_eq!(t.sync(false, at(6000)), Sync::Expired);
-    assert!(!t.shown(false));
-    t.set(true, now);
-    t.cancel();
     assert!(!t.shown(false));
 }
 
@@ -297,12 +295,12 @@ fn share_only_catalog_links() {
 }
 
 pub fn home_layout(w: i32, h: i32) -> (i32, bool, i32) {
-    let height = ((h - 254) / 3).clamp(85, 265);
+    let height = ((h - 216) / 3).clamp(85, 265);
     let compact = height < 157;
     let count = if compact {
         ((w - 244) / 200).clamp(2, 5)
     } else {
-        ((w - 244) / 150).clamp(3, 7)
+        ((w - 244) / (height - 92 + 32)).clamp(3, 8)
     };
     (height, compact, count)
 }
@@ -311,7 +309,7 @@ fn home_artwork_fits_cache() {
     for (w, h) in [(834, 550), (1080, 760), (2560, 1440)] {
         let (height, _, count) = home_layout(w, h);
         assert!(count * 3 + 1 <= 26);
-        assert!(height * 3 + 254 <= h);
+        assert!(height * 3 + 216 <= h);
         let span = shelf(20, 40, count as usize, 19);
         assert_eq!(span.end, 40);
         assert_eq!(span.len(), count as usize);

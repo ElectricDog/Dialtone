@@ -2,7 +2,7 @@ use super::*;
 use dialtone::{
     api::{
         Detail,
-        control::{Command, Device, Event},
+        control::{Command, Device, Event, Source, Target},
     },
     music::{Lyrics, lookup, saved},
 };
@@ -17,6 +17,7 @@ pub enum Panel {
     Outputs,
     Blocked,
 }
+pub const ALONE: &str = "Spotify could not open the whole list, so this song plays on its own.";
 #[derive(Default)]
 pub struct Studio {
     pub panel: Panel,
@@ -132,7 +133,7 @@ impl Studio {
     pub fn draw(&self, p: &mut Paint, n: &Now, w: i32, h: i32) {
         let mid = h / 2;
         p.fade(rect(0, 0, w, h), tint(), BG);
-        p.button(
+        p.ghost(
             rect(w - 110, 20, 84, 36),
             Hit::Panel(Panel::Closed),
             "Close",
@@ -140,15 +141,18 @@ impl Studio {
             false,
         );
         let title = match self.panel {
-            Panel::Lyrics => "SYNCHRONIZED LYRICS    /    LRCLIB",
-            Panel::Outputs => "SPOTIFY CONNECT",
-            _ => "BLOCKED ARTISTS    /    SELECT TO ALLOW",
+            Panel::Lyrics => "",
+            Panel::Outputs => "Play on",
+            _ => "Blocked artists",
         };
-        p.text(rect(32, 18, w - 260, 28), title, SMALL, accent_color(), 0);
+        p.text(rect(32, 18, w - 260, 40), title, LEAD, FG, 0);
+        if self.panel == Panel::Blocked {
+            p.text(rect(32, 54, w - 64, 22), "Select an artist to allow them again", SMALL, PALE, 0);
+        }
         if matches!(self.panel, Panel::Outputs | Panel::Blocked) {
             let output = self.panel == Panel::Outputs;
             let mut labels = if output {
-                vec!["Dialtone   ·   This PC".to_owned()]
+                vec!["This PC".to_owned()]
             } else {
                 vec![]
             };
@@ -157,7 +161,7 @@ impl Studio {
                     format!(
                         "{}{}",
                         d.name,
-                        if d.is_active { "   ·   Active" } else { "" }
+                        if d.is_active { " (playing)" } else { "" }
                     )
                 }))
             } else {
@@ -174,7 +178,7 @@ impl Studio {
             }
             for (i, label) in labels.iter().enumerate().skip(self.page).take(6) {
                 p.button(
-                    rect(w / 2 - 245, 60 + 47 * (i - self.page) as i32, 490, 40),
+                    rect(w / 2 - 245, 84 + 47 * (i - self.page) as i32, 490, 40),
                     Hit::Choose(i),
                     label,
                     TEXT,
@@ -210,11 +214,12 @@ impl Studio {
             }
             return;
         }
+        p.text(rect(32, 18, w - 170, 34), &n.name, LEAD, FG, 0);
         p.text(
-            rect(32, 46, w - 280, 38),
-            &format!("{}   ·   {}", n.name, n.by),
-            BOLD,
-            FG,
+            rect(32, 50, w - 170, 22),
+            &format!("{}. Lyrics from LRCLIB.", n.by),
+            SMALL,
+            PALE,
             0,
         );
         if self.panel == Panel::Lyrics {
@@ -243,22 +248,25 @@ impl Studio {
                     }
                     let lit = Some(i) == now;
                     let hot = p.hover == Some(Hit::Line(i));
-                    let row = rect(42, y, w - 84, 44);
-                    if lit || hot {
-                        p.fill(row, if lit { SIDE } else { BOX }, 18)
+                    let row = rect(24, y, w - 48, 44);
+                    if hot {
+                        p.fill(row, HOVER, 8)
                     }
+                    // Lines dim with distance, so the eye rests on the one being sung.
+                    let away = (i as i32 - center).unsigned_abs().min(6);
+                    let grey = 0xb8 - away * 14;
                     p.text(
-                        rect(54, y, w - 108, 44),
+                        rect(32, y, w - 64, 44),
                         if s.is_empty() { "•  •  •" } else { s },
-                        if lit { BOLD } else { TEXT },
+                        if lit { LEAD } else { HEAD },
                         if lit {
                             accent_color()
                         } else if hot {
                             FG
                         } else {
-                            PALE
+                            rgb(grey << 16 | grey << 8 | (grey + 8))
                         },
-                        DT_CENTER,
+                        0,
                     );
                     p.zones.push((row, Hit::Line(i)));
                 }
@@ -301,7 +309,12 @@ impl App {
     fn received(&mut self, e: Event) {
         match e {
             Event::Devices(v) => {
-                self.studio.devices = v.into_iter().filter(Device::available).collect();
+                // Dialtone itself is the "This PC" entry.
+                let own = self.live.as_ref().map(|s| s.engine.now.borrow().device.clone());
+                self.studio.devices = v
+                    .into_iter()
+                    .filter(|d| d.available() && Some(&d.name) != own.as_ref())
+                    .collect();
                 self.error.clear();
             }
             Event::Transferred(d) => {
@@ -335,6 +348,16 @@ impl App {
             }
             Event::Changed(d) => {
                 self.navigate(View::Open(d, ArtistTab::Releases));
+            }
+            Event::Alone(uri) => {
+                if self.studio.remote.is_none()
+                    && let Some(s) = &self.live
+                {
+                    self.error = match s.engine.load(vec![uri], 0) {
+                        Ok(()) => ALONE.into(),
+                        Err(e) => e.to_string(),
+                    }
+                }
             }
             Event::Notice(msg) => self.error = msg.into(),
             Event::Queue(rows)
@@ -437,6 +460,30 @@ impl App {
             s.engine.control.add(uri)?
         }
         Ok(())
+    }
+    /// The list a song row belongs to. None plays it alone and lets Spotify continue with similar songs.
+    fn source(&self, i: usize) -> Option<Source> {
+        let rows = &self.rows.rows;
+        let songs = |from: usize| {
+            let mut at = 0;
+            let mut uris = vec![];
+            for (j, t) in rows.iter().enumerate().skip(from) {
+                if t.uri.starts_with("spotify:track:") && !self.studio.muted(&t.credits()) {
+                    if j == i {
+                        at = uris.len();
+                    }
+                    uris.push(t.uri.clone());
+                }
+            }
+            Source::Songs(uris, at)
+        };
+        match &self.req.view {
+            View::Open(d, _) if !d.is_artist() => Some(Source::Context(d.uri.clone())),
+            View::Likes => Some(Source::Likes(self.req.offset + i)),
+            View::Queue => Some(songs(i)),
+            View::TopSongs | View::Recent | View::Open(..) => Some(songs(0)),
+            _ => None,
+        }
     }
     pub fn set_panel(&mut self, h: HWND, panel: Panel) -> anyhow::Result<()> {
         if panel != Panel::Lyrics {
@@ -604,11 +651,25 @@ impl App {
                 let uri = t.uri.clone();
                 if hit == Hit::Add(i) {
                     self.enqueue(&uri)?
-                } else if let Some(k) = self.studio.remote.clone() {
-                    self.selection = i;
-                    self.send_op(Command::Play(k, uri))?
-                } else {
+                } else if self.now.uri == uri
+                    && self.studio.remote.is_none()
+                    && matches!(self.now.status, "Playing" | "Paused")
+                {
                     return Ok(false);
+                } else {
+                    let source = self.source(i).filter(|_| uri.starts_with("spotify:track:"));
+                    let target = match self.studio.remote.clone() {
+                        Some(k) => Target::Device(k),
+                        None if source.is_none() || !self.now.paired => return Ok(false),
+                        None => Target::Local(self.now.device.clone()),
+                    };
+                    self.selection = i;
+                    self.error.clear();
+                    self.report.clear();
+                    self.send_op(match (source, target) {
+                        (Some(s), t) => Command::From(t, s, uri),
+                        (None, Target::Device(k) | Target::Local(k)) => Command::Play(k, uri),
+                    })?
                 }
             }
             Hit::PlayAll => {
@@ -640,7 +701,7 @@ impl App {
                     Hit::Shuffle => format!("shuffle?state={}", !self.shuffled()),
                     Hit::Repeat => format!(
                         "repeat?state={}",
-                        if self.repeating() { "off" } else { "context" }
+                        self.repeating().next().state()
                     ),
                     Hit::Seek => format!(
                         "seek?position_ms={}",

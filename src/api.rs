@@ -107,7 +107,7 @@ impl View {
             Self::Recent => "Recently played".into(),
             Self::Albums => "Albums".into(),
             Self::Playlists => "Playlists".into(),
-            Self::Queue => "Connect queue".into(),
+            Self::Queue => "Play queue".into(),
             Self::Search(q, _) => format!("“{q}”"),
             Self::Open(d, _) => d.name.clone(),
         }

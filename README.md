@@ -20,7 +20,7 @@ Use **Settings → Auto sign-in** to turn automatic startup login off or on. Tur
 
 ## Playback indicators in 1.6.1
 
-Both players show shuffle (Off or On) and repeat (Off, All or One). Buttons switch as soon as you click, and you can click again right away. If Spotify does not apply the change within six seconds, the button returns to the actual setting. The repeat button toggles collection repeat. One appears when another controller selects single-track repeat. Click it to turn repeat off.
+Shuffle and repeat sit beside the playback buttons. A lit icon with a dot means on. Repeat steps through off, the whole list, one song (the icon shows a 1) and off again. The icons change as soon as you click. If Spotify does not apply the change within six seconds, they return to the actual setting. Songs started from a playlist, album, Liked songs, Top songs or Recently played keep playing through that list, so both buttons have a list to work on. Liked songs loads up to 100 from the one you pick. Songs from search play alone and Spotify continues with similar music.
 
 ## New in 1.6.0
 
@@ -46,7 +46,7 @@ This release takes inspiration from [Spotifast](https://github.com/crmne/spotifa
 - If Soloist stops, Dialtone restarts it at the current volume, up to five times with growing delays, and resumes the song that was playing. Press play to try again after that.
 - Right-click a song, a cover card or the now-playing bar to copy its Spotify link, title or artist names, or open Spotify. Queue and artist/album navigation appear for supported items when metadata is available.
 - Use the arrows on Home to browse up to 20 items per row. Only visible covers and the current song need artwork requests.
-- Choose Mint, Sky, Iris or Peach in Settings. The preference is saved in %LOCALAPPDATA%/Dialtone/accent.
+- Page colors follow the cover that is open or playing. Choose a Mint, Sky, Iris or Peach accent in Settings, or Album to match the accent to the cover too. The preference is saved in %LOCALAPPDATA%/Dialtone/accent.
 - Windows play/pause, next and previous media commands work when routed to the app. Shortcuts require focus outside the search box. Press Escape to leave search.
 
 ## Explore music
@@ -90,7 +90,7 @@ Keep the control socket on loopback. Any local process with access to that socke
 
 - Search and press Enter, then pick Songs, Artists, Albums or Playlists. Click an artist for releases or matching songs. Songs uses search filtered by artist ID, so results can be incomplete. Back returns to the previous view and page.
 - Click an album or playlist cover to open it. Click a song title to play that URI, an artist or album name to browse when linked, or + to queue the track. Play all starts the album or playlist as a collection. Queue shows upcoming items reported by the player.
-- Space toggles playback. N and P skip. Left and right seek. Up and down adjust volume. Slash focuses search. J and K move selection. Enter opens it. Drag the timeline or volume slider. The buttons beside previous and next toggle shuffle and collection repeat.
+- Space toggles playback. N and P skip. Left and right seek. Up and down adjust volume. Slash focuses search. J and K move selection. Enter opens it. Drag the timeline or volume slider. The buttons beside previous and next control shuffle and repeat.
 - The RAM display measures Dialtone alone. Artwork loads off the UI thread. The 32-entry thumbnail cache uses up to 3.125 MiB of pixel storage, excluding temporary decoding buffers, queued images and other app memory.
 
 ## Build and configuration

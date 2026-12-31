@@ -23,11 +23,26 @@ pub enum Command {
     Append(String, String),
     Remove(Detail, String),
     Play(String, String),
+    /// Play a song inside its list, so shuffle and repeat have a list to work with.
+    From(Target, Source, String),
     Control(String, String),
     Order(Option<String>, String, Vec<String>),
     Queue,
 }
+pub enum Target {
+    Device(String),
+    /// The local player. Soloist reports only its name, so its ID is looked up.
+    Local(String),
+}
+pub enum Source {
+    Context(String),
+    Songs(Vec<String>, usize),
+    /// Liked songs, starting at this position.
+    Likes(usize),
+}
 pub enum Event {
+    /// The list could not be started. Play this song on its own instead.
+    Alone(String),
     Devices(Vec<Device>),
     Transferred(Device),
     State(String, Box<crate::player::Now>),
@@ -46,6 +61,13 @@ fn id(uri: &str) -> Result<&str> {
     uri.strip_prefix("spotify:playlist:")
         .filter(|s| !s.is_empty() && s.bytes().all(|c| c.is_ascii_alphanumeric()))
         .ok_or(Error::Message("Invalid playlist"))
+}
+fn start(source: Source, uri: &str) -> Value {
+    match source {
+        Source::Context(list) => json!({"context_uri":list,"offset":{"uri":uri}}),
+        Source::Songs(uris, at) => json!({"uris":uris,"offset":{"position":at}}),
+        Source::Likes(_) => json!({"uris":[uri]}),
+    }
 }
 fn playback(uri: &str) -> Value {
     if uri.starts_with("spotify:track:") {
@@ -103,6 +125,47 @@ impl Api {
             };
         }
         Err(Error::Revoked)
+    }
+    async fn play_from(&mut self, target: Target, source: Source, uri: &str) -> Result<()> {
+        let key = match target {
+            Target::Device(key) => key,
+            Target::Local(name) => self
+                .get::<Devices>("me/player/devices", &[])
+                .await?
+                .devices
+                .into_iter()
+                .find(|d| d.available() && d.name == name)
+                .and_then(|d| d.id)
+                .ok_or(Error::Message("Dialtone is not listed as a device yet"))?,
+        };
+        let source = if let Source::Likes(at) = source {
+            let mut uris = vec![];
+            for page in 0..2 {
+                let offset = (at + page * 50).to_string();
+                let v = self
+                    .get::<Value>("me/tracks", &[("limit", "50"), ("offset", &offset)])
+                    .await?;
+                let items = v["items"].as_array().map_or(&[][..], |v| v);
+                uris.extend(
+                    items
+                        .iter()
+                        .filter_map(|i| i["track"]["uri"].as_str().or(i["item"]["uri"].as_str()))
+                        .filter(|u| u.starts_with("spotify:track:"))
+                        .map(str::to_owned),
+                );
+                if items.len() < 50 {
+                    break;
+                }
+            }
+            // The library may have changed since this page was drawn.
+            let at = uris.iter().position(|u| u == uri);
+            Source::Songs(uris, at.ok_or(Error::Message("Refresh your liked songs"))?)
+        } else {
+            source
+        };
+        self.change(Method::PUT, "me/player/play", Some(&key), start(source, uri))
+            .await?;
+        Ok(())
     }
     pub(super) async fn control(&mut self, msg: Command) -> Result<Event> {
         use Command::*;
@@ -185,6 +248,17 @@ impl Api {
                     .await?;
                 Ok(Event::Sent)
             }
+            From(target, source, uri) => {
+                let local = matches!(target, Target::Local(_));
+                match self.play_from(target, source, &uri).await {
+                    Ok(()) => Ok(Event::Sent),
+                    Err(e) if local => {
+                        tracing::warn!("list playback failed: {e}");
+                        Ok(Event::Alone(uri))
+                    }
+                    Err(e) => Err(e),
+                }
+            }
             Control(key, path) => {
                 let method =
                     if path.starts_with("queue?") || matches!(path.as_str(), "next" | "previous") {
@@ -246,6 +320,15 @@ mod tests {
         assert_eq!(id("spotify:playlist:xyz").ok(), Some("xyz"));
         assert!(id("spotify:playlist:a/path").is_err());
         assert!(id("spotify:track:a").is_err())
+    }
+    #[test]
+    fn songs_keep_their_list() {
+        let v = start(Source::Context("spotify:album:x".into()), "spotify:track:b");
+        assert_eq!(v["context_uri"], "spotify:album:x");
+        assert_eq!(v["offset"]["uri"], "spotify:track:b");
+        let v = start(Source::Songs(vec!["a".into(), "b".into()], 1), "b");
+        assert_eq!(v["uris"][1], "b");
+        assert_eq!(v["offset"]["position"], 1);
     }
     #[test]
     fn track_vs_collection() {

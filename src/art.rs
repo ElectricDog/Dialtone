@@ -6,6 +6,55 @@ pub struct Tile {
     pub w: i32,
     pub h: i32,
     pub pixels: Vec<u8>,
+    /// The colour that characterises this cover, as 0xRRGGBB.
+    pub tone: u32,
+}
+/// Finds the most vivid common hue. Grey covers return grey.
+fn tone(bgra: &[u8]) -> u32 {
+    let mut bins = [[0f32; 4]; 18];
+    for p in bgra.chunks_exact(4).step_by(7) {
+        let (b, g, r) = (p[0] as f32, p[1] as f32, p[2] as f32);
+        let (max, min) = (r.max(g).max(b), r.min(g).min(b));
+        let d = max - min;
+        if d < 24. || max < 40. {
+            continue;
+        }
+        let hue = if max == r {
+            ((g - b) / d).rem_euclid(6.)
+        } else if max == g {
+            (b - r) / d + 2.
+        } else {
+            (r - g) / d + 4.
+        };
+        let weight = d * d / max;
+        let bin = &mut bins[(hue * 3.) as usize % 18];
+        for (sum, v) in bin.iter_mut().zip([weight, r * weight, g * weight, b * weight]) {
+            *sum += v
+        }
+    }
+    let best = bins.iter().max_by(|a, b| a[0].total_cmp(&b[0]));
+    match best {
+        Some(b) if b[0] > bgra.len() as f32 / 1000. => {
+            let c = |v: f32| (v / b[0]) as u32;
+            c(b[1]) << 16 | c(b[2]) << 8 | c(b[3])
+        }
+        _ => 0x808080,
+    }
+}
+/// Keeps a colour's hue while fixing lightness and limiting saturation, both 0 to 1.
+pub fn shade(color: u32, light: f32, floor: f32, ceiling: f32) -> u32 {
+    let c = [color >> 16 & 255, color >> 8 & 255, color & 255].map(|v| v as f32 / 255.);
+    let max = c[0].max(c[1]).max(c[2]);
+    let min = c[0].min(c[1]).min(c[2]);
+    let (mid, half) = ((max + min) / 2., (max - min) / 2.);
+    if half < 0.03 {
+        let v = (light * 255.) as u32;
+        return v << 16 | v << 8 | v;
+    }
+    let sat = (half / mid.min(1. - mid)).clamp(floor, ceiling);
+    let reach = sat * light.min(1. - light);
+    let out = c.map(|v| ((light + (v - mid) / half * reach).clamp(0., 1.) * 255.) as u32);
+    out[0] << 16 | out[1] << 8 | out[2]
 }
 type Cached = (String, Option<Tile>);
 pub struct Art {
@@ -42,6 +91,7 @@ fn decode(bytes: Vec<u8>) -> Option<Tile> {
         pix.swap(0, 2);
     }
     Some(Tile {
+        tone: tone(&pixels),
         w: w as i32,
         h: h as i32,
         pixels,
@@ -155,5 +205,13 @@ mod tests {
         let tile = decode(b.into_inner()).expect("valid");
         assert_eq!(tile.pixels.len(), 160 * 160 * 4);
         assert_eq!(tile.pixels[0], 90);
+        assert_eq!(tile.tone, 0x0a325a);
+        assert_eq!(tone(&[70; 4000]), 0x808080);
+    }
+    #[test]
+    fn shades_keep_hue() {
+        let c = shade(0x0a325a, 0.75, 0.5, 0.9);
+        assert!(c & 255 > c >> 8 & 255 && c >> 8 & 255 > c >> 16);
+        assert_eq!(shade(0x808080, 0.5, 0.5, 0.9), 0x7f7f7f);
     }
 }

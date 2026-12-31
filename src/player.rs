@@ -32,14 +32,20 @@ impl Repeat {
             _ => None,
         }
     }
-    pub fn enabled(self) -> bool {
-        self != Self::Off
-    }
-    pub fn label(self) -> &'static str {
+    /// The order the repeat button steps through.
+    pub fn next(self) -> Self {
         match self {
-            Self::Off => "Off",
-            Self::All => "All",
-            Self::One => "One",
+            Self::Off => Self::All,
+            Self::All => Self::One,
+            Self::One => Self::Off,
+        }
+    }
+    /// The name Spotify's Web API uses.
+    pub fn state(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::All => "context",
+            Self::One => "track",
         }
     }
 }
@@ -480,9 +486,18 @@ impl Control {
     pub fn shuffle(&self, enabled: bool) -> Result<()> {
         self.dispatch(json!({"type":"command","command":"set_shuffle","enabled":enabled}))
     }
-    pub fn repeat(&self, enabled: bool) -> Result<()> {
-        self.dispatch(json!({"type":"command","command":"set_repeat_track","enabled":false}))?;
-        self.dispatch(json!({"type":"command","command":"set_repeat_context","enabled":enabled}))
+    /// Two switches, sent in the order Spotify documents: clear one, then set the other.
+    pub fn repeat(&self, mode: Repeat) -> Result<()> {
+        let set = |name: &str, on: bool| {
+            self.dispatch(json!({"type":"command","command":name,"enabled":on}))
+        };
+        if mode == Repeat::One {
+            set("set_repeat_context", false)?;
+            set("set_repeat_track", true)
+        } else {
+            set("set_repeat_track", false)?;
+            set("set_repeat_context", mode == Repeat::All)
+        }
     }
     pub fn activate(&self) -> Result<()> {
         self.dispatch(command("activate"))
@@ -643,12 +658,12 @@ mod tests {
     #[test]
     fn options_survive_partial_events_and_match_connect() -> Result<()> {
         let mut n = Now::default();
-        for (raw, label, enabled) in [("context", "All", true), ("track", "One", true), ("off", "Off", false)] {
+        for (raw, mode, enabled) in [("context", Repeat::All, true), ("track", Repeat::One, true), ("off", Repeat::Off, false)] {
             n.apply(&json!({"type":"options_changed","options":{"shuffle":enabled,"repeat":raw}}));
             n.apply(&json!({"type":"position_sync","position":{"position_ms":700}}));
             let remote = Now::web(&json!({"device":{"id":"a"},"shuffle_state":enabled,"repeat_state":raw}), "a")?;
-            assert_eq!(n.repeat.label(), label);
-            assert_eq!(n.repeat.enabled(), enabled);
+            assert_eq!(n.repeat, mode);
+            assert_eq!(mode.state(), raw);
             assert_eq!(n.shuffle, enabled);
             assert_eq!((remote.repeat, remote.shuffle), (n.repeat, n.shuffle));
         }
@@ -665,7 +680,7 @@ mod tests {
                 let mut ws = tokio_tungstenite::accept_async(stream).await?;
                 ws.send(Message::text(json!({"type":"auth_state","logged_in":true}).to_string())).await?;
                 // Each round reads its commands, then sends only command_result.
-                for count in [1, 1, 2, 2, 2] {
+                for count in [1, 1, 2, 2, 2, 2] {
                     let mut names = vec![];
                     for _ in 0..count {
                         let frame = ws.next().await.ok_or_else(|| anyhow::anyhow!("closed"))??;
@@ -685,10 +700,14 @@ mod tests {
             e.now.wait_for(|n| n.shuffle).await?;
             e.control.shuffle(false)?;
             e.now.wait_for(|n| !n.shuffle).await?;
-            e.control.repeat(true)?;
-            e.now.wait_for(|n| n.repeat == Repeat::All).await?;
-            e.control.repeat(false)?;
-            e.now.wait_for(|n| n.repeat == Repeat::Off).await?;
+            // Step the button all the way round.
+            let mut mode = Repeat::Off;
+            for _ in 0..3 {
+                mode = mode.next();
+                e.control.repeat(mode)?;
+                e.now.wait_for(|n| n.repeat == mode).await?;
+            }
+            assert_eq!(mode, Repeat::Off);
             // Two quick clicks: only the newest value is applied.
             e.control.shuffle(false)?;
             e.control.shuffle(true)?;
@@ -788,7 +807,7 @@ mod tests {
  e.control.set_position_ms(10000)?;
  e.control.set_volume(32768)?;
  e.control.next()?;
- e.control.prev()?; e.control.add("spotify:track:fixture")?;e.control.shuffle(true)?;e.control.repeat(true)?;e.control.refresh_state()?;
+ e.control.prev()?; e.control.add("spotify:track:fixture")?;e.control.shuffle(true)?;e.control.repeat(Repeat::All)?;e.control.refresh_state()?;
  server.await??;
  e.close().await;
  Ok::<_,anyhow::Error>(())

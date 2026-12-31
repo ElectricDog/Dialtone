@@ -12,7 +12,7 @@ use dialtone::{
     api::{Api, ArtistTab, Kind, Listing, Request, View},
     auth,
     config::Config,
-    player::{Engine, Now},
+    player::{Engine, Now, Repeat},
 };
 use std::{
     cell::RefCell,
@@ -80,40 +80,58 @@ fn mem() -> String {
 const fn rgb(v: u32) -> u32 {
     (v & 255) << 16 | (v & 0xff00) | (v >> 16)
 }
-const BG: u32 = rgb(0x0e1015);
-const SIDE: u32 = rgb(0x15181f);
-const BOX: u32 = rgb(0x242a34);
-const PALE: u32 = rgb(0xa9b4bf);
-const FG: u32 = rgb(0xf1f5f7);
+const BG: u32 = rgb(0x101013);
+const SIDE: u32 = rgb(0x17171b);
+const BOX: u32 = rgb(0x26262c);
+const HOVER: u32 = rgb(0x35353d);
+const PALE: u32 = rgb(0xa8a8b3);
+const FG: u32 = rgb(0xf4f4f6);
+const ACCENTS: [&str; 5] = ["Mint", "Sky", "Iris", "Peach", "Album"];
 thread_local! {
- static THEME:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};
+ static THEME:std::cell::Cell<usize>=const{std::cell::Cell::new(4)};
  static TASKBAR:std::cell::Cell<u32>=const{std::cell::Cell::new(0)};
+ // The playing cover's colour. It outlives the cached cover itself.
+ static TONE:std::cell::Cell<u32>=const{std::cell::Cell::new(0x6f6a86)};
 }
 fn accent_color() -> u32 {
-    rgb([0x72e4b5, 0x8acbff, 0xc6adff, 0xffb589][THEME.get()])
+    rgb([0x72e4b5, 0x8acbff, 0xc6adff, 0xffb589]
+        .get(THEME.get())
+        .copied()
+        .unwrap_or_else(|| dialtone::art::shade(TONE.get(), 0.76, 0.45, 0.85)))
+}
+fn wash(tone: u32) -> u32 {
+    rgb(dialtone::art::shade(tone, 0.23, 0.2, 0.5))
 }
 fn tint() -> u32 {
-    rgb([0x203c36, 0x20354a, 0x342948, 0x452f28][THEME.get()])
+    wash(TONE.get())
 }
 
-const INK: u32 = rgb(0x10271f);
-const LINE: u32 = rgb(0x303740);
+const INK: u32 = rgb(0x131316);
+const LINE: u32 = rgb(0x2e2e35);
 const GOLD: u32 = rgb(0xffc584);
 const ICON: usize = 4;
 const SMALL: usize = 0;
 const TEXT: usize = 1;
 const BOLD: usize = 2;
 const TITLE: usize = 3;
-struct Fonts([HFONT; 6]);
+const HEAD: usize = 6;
+const LEAD: usize = 7;
+struct Fonts([HFONT; 8]);
 impl Fonts {
     fn new() -> Self {
+        // Windows 11 draws rounder icons at the same code points. Windows 10 lacks the font.
+        let icons = if installed(w!("Segoe Fluent Icons")) {
+            w!("Segoe Fluent Icons")
+        } else {
+            w!("Segoe MDL2 Assets")
+        };
         let f = |size: i32, bold: bool, symbol: bool| unsafe {
             CreateFontW(
                 -size,
                 0,
                 0,
                 0,
-                if bold { 650 } else { 400 },
+                if bold { 600 } else { 400 },
                 0,
                 0,
                 0,
@@ -123,7 +141,7 @@ impl Fonts {
                 5,
                 0,
                 if symbol {
-                    w!("Segoe MDL2 Assets")
+                    icons
                 } else {
                     w!("Segoe UI")
                 },
@@ -133,10 +151,25 @@ impl Fonts {
             f(13, false, false),
             f(16, false, false),
             f(16, true, false),
-            f(30, true, false),
+            f(34, true, false),
             f(17, false, true),
             f(23, false, true),
+            f(20, true, false),
+            f(24, true, false),
         ])
+    }
+}
+fn installed(name: *const u16) -> bool {
+    unsafe {
+        let dc = GetDC(null_mut());
+        let font = CreateFontW(-16, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, name);
+        let old = SelectObject(dc, font);
+        let mut got = [0u16; 64];
+        let n = GetTextFaceW(dc, 64, got.as_mut_ptr());
+        SelectObject(dc, old);
+        DeleteObject(font);
+        ReleaseDC(null_mut(), dc);
+        (0..n.max(1) as usize).all(|i| got[i] == *name.add(i))
     }
 }
 impl Drop for Fonts {
@@ -242,14 +275,14 @@ impl Paint<'_> {
             if smooth::draw(
                 self.dc,
                 rect(r.left + (size - w) / 2, r.top + (size - h) / 2, w, h),
-                if circle && w == h { size } else { 6 },
+                if circle && w == h { size } else { (size / 14).clamp(5, 10) },
                 shade,
                 Some(img),
             ) {
                 return;
             }
         }
-        self.fill(r, shade, if circle { size } else { 7 });
+        self.fill(r, shade, if circle { size } else { (size / 14).clamp(5, 10) });
         if circle {
             let initials = seed
                 .split_whitespace()
@@ -334,57 +367,84 @@ impl Paint<'_> {
         self.fill(
             r,
             match (primary, hot) {
-                (true, true) => rgb(0xe5f4fa),
+                (true, true) => FG,
                 (true, false) => accent_color(),
-                (false, true) => rgb(0x39434b),
+                (false, true) => HOVER,
                 _ => BOX,
             },
             if primary {
                 (r.bottom - r.top + 1) / 2
             } else {
-                10
+                8
             },
         );
         self.text(r, s, font, if primary { INK } else { FG }, DT_CENTER);
         self.zones.push((r, action));
     }
-    fn mode(&mut self, r: RECT, hit: Hit, label: &str, mini: bool) {
-        let (icon, name) = if hit == Hit::Shuffle {
-            ("\u{e8b1}", "Shuffle")
-        } else {
-            ("\u{e8ee}", "Repeat")
-        };
-        let on = label != "Off";
-        let hot = self.hover == Some(hit);
-        let bg = match (on, hot) {
-            (true, _) => accent_color(),
-            (false, true) => rgb(0x39434b),
-            _ => BOX,
-        };
-        let fg = if on { INK } else { FG };
-        self.fill(r, bg, 11);
-        if mini {
-            let width = r.right - r.left;
-            self.text(rect(r.left, r.top + 3, width, 21), icon, ICON, fg, DT_CENTER);
-            self.text(rect(r.left, r.top + 24, width, 18), label, SMALL, fg, DT_CENTER);
-        } else {
-            self.text(rect(r.left + 5, r.top, 24, 36), icon, ICON, fg, DT_CENTER);
-            self.text(rect(r.left + 29, r.top, 72, 36), &format!("{name} {label}"), SMALL, fg, DT_CENTER);
+    /// A quiet control: no box until the pointer is over it.
+    fn ghost(&mut self, r: RECT, action: Hit, s: &str, font: usize, on: bool) {
+        let hot = self.hover == Some(action);
+        if hot {
+            self.fill(r, HOVER, 8)
         }
-        self.zones.push((r, hit));
+        let color = if on {
+            accent_color()
+        } else if hot {
+            FG
+        } else {
+            PALE
+        };
+        self.text(r, s, font, color, DT_CENTER);
+        self.zones.push((r, action));
+    }
+    /// One choice in a row of them. Only the chosen one is filled.
+    fn tab(&mut self, r: RECT, action: Hit, s: &str, on: bool) {
+        let hot = self.hover == Some(action);
+        if on || hot {
+            self.fill(r, if on { FG } else { HOVER }, (r.bottom - r.top) / 2)
+        }
+        let color = if on {
+            INK
+        } else if hot {
+            FG
+        } else {
+            PALE
+        };
+        self.text(r, s, SMALL, color, DT_CENTER);
+        self.zones.push((r, action));
+    }
+    fn modes(&mut self, left: RECT, right: RECT, shuffle: bool, repeat: Repeat) {
+        for (r, hit, glyph, on) in [
+            (left, Hit::Shuffle, "\u{e8b1}", shuffle),
+            (
+                right,
+                Hit::Repeat,
+                if repeat == Repeat::One { "\u{e8ed}" } else { "\u{e8ee}" },
+                repeat != Repeat::Off,
+            ),
+        ] {
+            self.ghost(r, hit, glyph, ICON, on);
+            // A dot as well as colour, so the state never depends on colour alone.
+            if on {
+                let x = (r.left + r.right) / 2;
+                self.fill(rect(x - 2, r.bottom - 5, 5, 5), accent_color(), 3)
+            }
+        }
+    }
+    fn heart(&mut self, r: RECT, saving: bool, liked: bool) {
+        let glyph = if liked { "\u{eb52}" } else { "\u{eb51}" };
+        self.ghost(r, Hit::Favorite, if saving { "\u{e712}" } else { glyph }, ICON, liked);
     }
     fn slider(&mut self, r: RECT, hit: Hit, v: f64) {
         let y = (r.top + r.bottom) / 2;
         let width = r.right - r.left;
         let fill = (width as f64 * v.clamp(0., 1.)) as i32;
-        self.fill(rect(r.left, y - 2, width, 5), rgb(0x424b54), 2);
-        self.fill(rect(r.left, y - 2, fill, 5), accent_color(), 2);
-        let d = if self.hover == Some(hit) { 7 } else { 5 };
-        self.fill(
-            rect(r.left + fill - d, y - d, 2 * d + 1, 2 * d + 1),
-            FG,
-            d + 1,
-        );
+        let hot = self.hover == Some(hit);
+        self.fill(rect(r.left, y - 2, width, 4), rgb(0x45454e), 2);
+        self.fill(rect(r.left, y - 2, fill, 4), if hot { accent_color() } else { FG }, 2);
+        if hot {
+            self.fill(rect(r.left + fill - 6, y - 6, 13, 13), FG, 7);
+        }
         self.zones.push((r, hit));
     }
 }
@@ -404,6 +464,11 @@ enum SignIn {
     Switch,
 }
 
+#[derive(Default)]
+struct Modes {
+    shuffle: crate::interactions::Toggle<bool>,
+    repeat: crate::interactions::Toggle<Repeat>,
+}
 /// Brings Soloist back after it exits, without another sign-in.
 #[derive(Default)]
 struct Recovery {
@@ -425,7 +490,7 @@ struct App {
     auto_login: bool,
     memory_only: bool,
     restoring: bool,
-    modes: [crate::interactions::Toggle; 2],
+    modes: Modes,
     studio: studio::Studio,
     updater: dialtone::update::Updater,
     restart: Option<dialtone::update::Staged>,
@@ -910,7 +975,10 @@ impl App {
                     self.modes = Default::default();
                     self.volume.sync(self.now.volume, Instant::now(), true);
                 }
-                self.error = report.primary().into();
+                // Soloist accepting a fallback must not wipe the note that explains it.
+                if !self.report.is_empty() || self.error != studio::ALONE {
+                    self.error = report.primary().into();
+                }
                 dirty = true;
             }
             while let Ok((req, result)) = s.updates.try_recv() {
@@ -1006,14 +1074,17 @@ impl App {
         }
         dirty |= self.studio_tick(window);
         let mut refresh = false;
-        for (slot, actual) in self.modes.iter_mut().zip([self.now.shuffle, self.now.repeat.enabled()]) {
+        if !self.now.paired || self.now.status == "Disconnected" {
+            dirty |= self.shuffled() != self.now.shuffle || self.repeating() != self.now.repeat;
+            self.modes = Default::default();
+        }
+        let now = Instant::now();
+        for state in [
+            self.modes.shuffle.sync(self.now.shuffle, now),
+            self.modes.repeat.sync(self.now.repeat, now),
+        ] {
             use crate::interactions::Sync;
-            if !self.now.paired || self.now.status == "Disconnected" {
-                dirty |= slot.shown(actual) != actual;
-                slot.cancel();
-                continue;
-            }
-            match slot.sync(actual, Instant::now()) {
+            match state {
                 Sync::Idle => {}
                 Sync::Confirmed => dirty = true,
                 Sync::Query => refresh = true,
@@ -1070,10 +1141,10 @@ impl App {
         dirty | self.art.update()
     }
     fn shuffled(&self) -> bool {
-        self.modes[0].shown(self.now.shuffle)
+        self.modes.shuffle.shown(self.now.shuffle)
     }
-    fn repeating(&self) -> bool {
-        self.modes[1].shown(self.now.repeat.enabled())
+    fn repeating(&self) -> Repeat {
+        self.modes.repeat.shown(self.now.repeat)
     }
     fn fraction(&self, hit: Hit, default: f64) -> f64 {
         self.drag.filter(|d| d.0 == hit).map_or(default, |d| d.2)
@@ -1082,12 +1153,8 @@ impl App {
         let (w, h) = (self.width, self.height);
         let y = h - 110;
         let n = &self.now;
-        let shuffle = if self.shuffled() { "On" } else { "Off" };
-        let repeat = match (self.repeating(), n.repeat.enabled()) {
-            (true, false) => "All",
-            (false, _) => "Off",
-            _ => n.repeat.label(),
-        };
+        let shuffle = self.shuffled();
+        let repeat = self.repeating();
         let vol = self.fraction(Hit::Volume, self.volume.displayed(n.volume));
         let progress = self.fraction(Hit::Seek, n.elapsed() as f64 / n.duration.max(1) as f64);
         if only_bar {
@@ -1109,6 +1176,9 @@ impl App {
         } else {
             self.zones.clear()
         }
+        if let Some(t) = self.art.get(n.cover.as_deref()) {
+            TONE.set(t.tone)
+        }
         let mut p = Paint {
             dc,
             fonts: &self.fonts,
@@ -1117,98 +1187,64 @@ impl App {
         };
         if self.mini {
             p.zones.clear();
-            p.fade(rect(0, 0, w, h), rgb(0x233442), BG);
+            p.fade(rect(0, 0, w, h), tint(), BG);
             p.artwork(
-                rect(14, 12, 58, 58),
+                rect(14, 12, 62, 62),
                 self.art.get(n.cover.as_deref()),
                 &n.name,
                 false,
             );
+            let note = if !self.error.is_empty() {
+                &self.error
+            } else if matches!(n.status, "Playing" | "Paused") {
+                &n.by
+            } else {
+                n.status
+            };
+            p.text(rect(90, 18, w - 226, 24), &n.name, BOLD, FG, 0);
             p.text(
-                rect(84, 8, w - 215, 22),
-                if !self.error.is_empty() {
-                    &self.error
-                } else {
-                    n.status
-                },
+                rect(90, 42, w - 226, 20),
+                note,
                 SMALL,
-                if self.error.is_empty() {
-                    accent_color()
-                } else {
-                    GOLD
-                },
+                if self.error.is_empty() { PALE } else { GOLD },
                 0,
             );
-            p.text(rect(84, 29, w - 215, 22), &n.name, BOLD, FG, 0);
-            p.text(rect(84, 51, w - 215, 19), &n.by, SMALL, PALE, 0);
-            p.button(
-                rect(w - 119, 13, 44, 29),
-                Hit::Pin,
-                "Pin",
-                SMALL,
-                self.pinned,
-            );
-            p.button(rect(w - 69, 13, 55, 29), Hit::Mini, "Full", SMALL, false);
-            p.button(rect(w - 119, 46, 44, 26), Hit::Tray, "Tray", SMALL, false);
-            p.button(
-                rect(w - 69, 46, 55, 26),
-                Hit::Favorite,
-                if self.saving {
-                    "…"
-                } else if self.favorite == Some(true) {
-                    "♥"
-                } else {
-                    "♡"
-                },
-                BOLD,
-                self.favorite == Some(true),
-            );
+            p.ghost(rect(w - 128, 12, 38, 30), Hit::Pin, "\u{e718}", ICON, self.pinned);
+            p.ghost(rect(w - 88, 12, 38, 30), Hit::Tray, "\u{e70d}", ICON, false);
+            p.ghost(rect(w - 48, 12, 38, 30), Hit::Mini, "\u{e740}", ICON, false);
+            p.heart(rect(w - 48, 46, 38, 30), self.saving, self.favorite == Some(true));
             p.text(
-                rect(9, 74, 51, 23),
+                rect(9, 82, 51, 22),
                 &clock((progress * n.duration as f64) as u32),
                 SMALL,
                 PALE,
                 DT_CENTER,
             );
-            p.slider(rect(65, 73, w - 130, 26), Hit::Seek, progress);
-            p.text(
-                rect(w - 60, 74, 51, 23),
-                &clock(n.duration),
-                SMALL,
-                PALE,
-                DT_CENTER,
-            );
-            p.mode(rect(10, 105, 40, 46), Hit::Shuffle, shuffle, true);
-            p.mode(rect(187, 105, 40, 46), Hit::Repeat, repeat, true);
-            for (x, hit, glyph, on) in [
-                (55, Hit::Prev, "\u{e892}", false),
-                (149, Hit::Next, "\u{e893}", false),
-                (
-                    235,
-                    Hit::Mute,
-                    if vol < 0.005 { "\u{e74f}" } else { "\u{e767}" },
-                    false,
-                ),
-            ] {
-                p.button(rect(x, 111, 34, 34), hit, glyph, ICON, on);
-            }
+            p.slider(rect(65, 81, w - 130, 24), Hit::Seek, progress);
+            p.text(rect(w - 60, 82, 51, 22), &clock(n.duration), SMALL, PALE, DT_CENTER);
+            p.modes(rect(12, 114, 38, 38), rect(202, 114, 38, 38), shuffle, repeat);
+            p.ghost(rect(54, 114, 38, 38), Hit::Prev, "\u{e892}", ICON, false);
+            p.ghost(rect(160, 114, 38, 38), Hit::Next, "\u{e893}", ICON, false);
             p.button(
-                rect(96, 105, 46, 46),
+                rect(103, 110, 46, 46),
                 Hit::Play,
-                if n.status == "Playing" {
-                    "\u{e769}"
-                } else {
-                    "\u{e768}"
-                },
-                5,
+                if n.status == "Playing" { "\u{e769}" } else { "\u{e768}" },
+                ICON,
                 true,
             );
-            p.slider(rect(280, 112, w - 336, 32), Hit::Volume, vol);
+            p.ghost(
+                rect(w - 178, 116, 34, 34),
+                Hit::Mute,
+                if vol < 0.005 { "\u{e74f}" } else { "\u{e767}" },
+                ICON,
+                false,
+            );
+            p.slider(rect(w - 138, 117, 82, 32), Hit::Volume, vol);
             p.text(
-                rect(w - 49, 111, 46, 34),
+                rect(w - 52, 116, 44, 34),
                 &format!("{:.0}%", vol * 100.),
                 SMALL,
-                FG,
+                PALE,
                 DT_CENTER,
             );
             return;
@@ -1227,7 +1263,7 @@ impl App {
             if self.live.is_none() {
                 let x = w / 2 - 214;
                 let mid = h / 2;
-                p.fade(rect(0, 0, w, h), rgb(0x163733), BG);
+                p.fade(rect(0, 0, w, h), tint(), BG);
                 p.fill(rect(x - 34, mid - 250, 496, 500), SIDE, 24);
                 logo(&p, x, mid - 224);
                 p.text(
@@ -1249,7 +1285,7 @@ impl App {
                 } else {
                     for (t, label) in [
                         (-112, "Spotify Dashboard client ID"),
-                        (-27, "Soloist API key   ·   Leave blank if already saved"),
+                        (-27, "Soloist API key (leave blank if already saved)"),
                     ] {
                         p.text(rect(x, mid + t, 425, 22), label, SMALL, PALE, 0);
                         p.fill(rect(x, mid + t + 26, 428, 42), BOX, 10);
@@ -1288,14 +1324,13 @@ impl App {
             }
             p.fill(rect(0, 0, 190, y), SIDE, 0);
             logo(&p, 21, 22);
-            p.text(rect(24, 67, 150, 23), "YOUR LIBRARY", SMALL, PALE, 0);
             for (i, (v, label, glyph)) in [
                 (View::Home, "Home", "\u{e80f}"),
                 (View::Discover, "Made for you", "\u{e735}"),
+                (View::Queue, "Play queue", "\u{e8fd}"),
                 (View::Likes, "Liked songs", "\u{eb51}"),
                 (View::Playlists, "Playlists", "\u{e90b}"),
                 (View::Albums, "Albums", "\u{e93c}"),
-                (View::Queue, "Play queue", "\u{e8fd}"),
                 (View::TopArtists, "Top artists", "\u{e77b}"),
                 (View::TopSongs, "Top songs", "\u{e8d6}"),
                 (View::Recent, "Recently played", "\u{e81c}"),
@@ -1303,68 +1338,61 @@ impl App {
             .into_iter()
             .enumerate()
             {
-                let pitch = ((y - 208) / 9).clamp(24, 46);
-                let b = rect(12, 91 + i as i32 * pitch, 166, pitch - 2);
+                let pitch = ((y - 214) / 9).clamp(24, 40);
+                // Browse, your library, your listening: grouped by space alone.
+                let gap = (i / 3) as i32 * ((y - 190 - 9 * pitch) / 2).clamp(4, 16);
+                let b = rect(12, 74 + gap + i as i32 * pitch, 166, pitch - 2);
                 let active = self.req.view == v
                     || v == View::Recent
                         && matches!(self.req.view, View::RecentLists | View::RecentAlbums)
                     || v == View::Discover
                         && matches!(self.req.view, View::Mixes | View::Rediscover);
-                if active || p.hover == Some(Hit::Nav(i)) {
-                    p.fill(b, if active { tint() } else { BOX }, 11)
+                let hot = p.hover == Some(Hit::Nav(i));
+                if active {
+                    p.fill(b, BOX, 8)
                 }
-                let tone = if active { accent_color() } else { FG };
-                p.text(rect(25, b.top, 26, pitch - 2), glyph, ICON, tone, 0);
-                p.text(rect(56, b.top, 120, pitch - 2), label, BOLD, tone, 0);
+                let tone = if active || hot { FG } else { PALE };
+                let icon = if active { accent_color() } else { tone };
+                p.text(rect(24, b.top, 26, pitch - 2), glyph, ICON, icon, 0);
+                p.text(
+                    rect(56, b.top, 120, pitch - 2),
+                    label,
+                    if active { BOLD } else { TEXT },
+                    tone,
+                    0,
+                );
                 p.zones.push((b, Hit::Nav(i)));
             }
-            p.fill(rect(14, y - 119, 162, 104), BOX, 13);
-            p.text(
-                rect(27, y - 113, 135, 27),
-                if self.recovery.down && n.status == "Stopped" {
-                    "○   Soloist stopped"
-                } else if self.recovery.down {
-                    "○   Reconnecting"
-                } else if n.paired {
-                    "●   Soloist online"
-                } else {
-                    "○   Pair Soloist"
-                },
-                SMALL,
-                if n.paired && !self.recovery.down { accent_color() } else { GOLD },
-                0,
-            );
-            p.text(rect(27, y - 86, 130, 22), &self.ram, SMALL, PALE, 0);
-            p.button(
-                rect(18, y - 60, 66, 33),
-                Hit::Info,
-                "Settings",
-                SMALL,
-                false,
-            );
-            p.button(rect(86, y - 60, 43, 33), Hit::Mini, "Mini", SMALL, false);
-            p.button(rect(130, y - 60, 42, 33), Hit::Tray, "Tray", SMALL, false);
+            let (dot, state) = if self.recovery.down && n.status == "Stopped" {
+                (GOLD, "Soloist stopped")
+            } else if self.recovery.down {
+                (GOLD, "Reconnecting")
+            } else if n.paired {
+                (accent_color(), "Soloist online")
+            } else {
+                (GOLD, "Pair Soloist")
+            };
+            p.fill(rect(25, y - 78, 7, 7), dot, 4);
+            p.text(rect(40, y - 86, 136, 22), state, SMALL, FG, 0);
+            p.text(rect(40, y - 67, 136, 20), &self.ram, SMALL, PALE, 0);
+            p.ghost(rect(16, y - 42, 66, 30), Hit::Info, "Settings", SMALL, false);
+            p.ghost(rect(84, y - 42, 44, 30), Hit::Mini, "Mini", SMALL, false);
+            p.ghost(rect(130, y - 42, 44, 30), Hit::Tray, "Tray", SMALL, false);
             let start = 216;
             let end = w - 28;
             let view = &self.req.view;
-            let accent = match view {
-                View::Home => 0x19594e,
-                View::Discover | View::Mixes | View::Rediscover => 0x533669,
-                View::Likes => 0x423769,
-                View::Queue => 0x1e4654,
-                View::TopArtists => 0x593658,
-                View::TopSongs => 0x285050,
-                View::Recent => 0x403566,
-                View::Playlists => 0x1c5146,
-                View::Albums => 0x644035,
-                View::Search(..) => 0x323b63,
-                View::Open(d, _) if d.is_artist() => 0x57354d,
-                _ => 0x24564c,
+            // An open album or playlist colours its own page. Everything else follows the music.
+            let tone = match view {
+                View::Open(d, _) => self
+                    .art
+                    .get(d.image.as_deref().or(self.rows.portrait.as_deref()))
+                    .map(|t| t.tone),
+                _ => None,
             };
-            p.fade(rect(190, 0, w - 190, 227), rgb(accent), BG);
+            p.fade(rect(190, 0, w - 190, 300), wash(tone.unwrap_or(TONE.get())), BG);
             if !self.history.is_empty() {
-                p.button(
-                    rect(start, 17, 37, 37),
+                p.ghost(
+                    rect(start - 6, 17, 37, 37),
                     Hit::Return,
                     "\u{e72b}",
                     ICON,
@@ -1372,7 +1400,7 @@ impl App {
                 )
             }
             p.fill(rect(265, 15, w - 525, 41), BOX, 20);
-            p.button(
+            p.ghost(
                 rect(end - 218, 16, 80, 39),
                 Hit::Panel(Panel::Lyrics),
                 "Lyrics",
@@ -1388,10 +1416,10 @@ impl App {
                     Some(None) => "Create",
                     None => "Search",
                 },
-                BOLD,
-                true,
+                TEXT,
+                self.studio.naming.is_some(),
             );
-            p.button(
+            p.ghost(
                 rect(end - 38, 16, 38, 39),
                 Hit::Refresh,
                 "\u{e72c}",
@@ -1399,16 +1427,8 @@ impl App {
                 false,
             );
             if *view == View::Home {
-                p.text(rect(start, 70, end - start - 160, 33), "Home", TITLE, FG, 0);
-                p.button(
-                    rect(end - 152, 70, 152, 32),
-                    Hit::Collection(2),
-                    "Recent playlists",
-                    SMALL,
-                    false,
-                );
                 let (height, compact, count) = crate::interactions::home_layout(w, h);
-                let step = (end - start + 10) / count;
+                let step = (end - start + 20) / count;
                 let mut first = 0;
                 for (row, (label, action)) in [
                     ("Albums in rotation", Hit::Collection(1)),
@@ -1418,9 +1438,9 @@ impl App {
                 .into_iter()
                 .enumerate()
                 {
-                    let t = 111 + row as i32 * height;
-                    p.text(rect(start, t, end - start - 165, 26), label, BOLD, FG, 0);
-                    p.button(rect(end - 74, t, 74, 24), action, "See all", SMALL, false);
+                    let t = 74 + row as i32 * height;
+                    p.text(rect(start, t, end - start - 165, 28), label, HEAD, FG, 0);
+                    p.ghost(rect(end - 66, t + 1, 74, 26), action, "See all", SMALL, false);
                     let last = self.rows.sections[row];
                     if first == last {
                         p.text(
@@ -1439,8 +1459,8 @@ impl App {
                         crate::interactions::shelf(first, last, count as usize, self.shelves[row]);
                     self.shelves[row] = range.start - first;
                     if range.start > first {
-                        p.button(
-                            rect(end - 147, t, 28, 24),
+                        p.ghost(
+                            rect(end - 134, t + 1, 30, 26),
                             Hit::Shelf(row, false),
                             "\u{e76b}",
                             ICON,
@@ -1448,8 +1468,8 @@ impl App {
                         )
                     }
                     if range.end < last {
-                        p.button(
-                            rect(end - 114, t, 28, 24),
+                        p.ghost(
+                            rect(end - 102, t + 1, 30, 26),
                             Hit::Shelf(row, true),
                             "\u{e76c}",
                             ICON,
@@ -1461,39 +1481,33 @@ impl App {
                             continue;
                         };
                         let x = start + step * j as i32;
-                        let w = step - 10;
-                        let ch = height - 39;
-                        let card = rect(x, t + 31, w, ch);
-                        let hot = p.hover == Some(Hit::Row(i));
-                        p.fill(card, if hot { BOX } else { SIDE }, 12);
+                        let w = step - 20;
                         let size = if compact {
-                            (ch - 12).min(72)
+                            (height - 43).min(72)
                         } else {
-                            (ch - 59).min(w - 20).min(160)
+                            (height - 92).min(w).min(176)
                         };
-                        let ax = if compact { x + 6 } else { x + (w - size) / 2 };
+                        let artist = item.uri.starts_with("spotify:artist:");
+                        let card = rect(x - 7, t + 30, w + 14, height - 32);
+                        let hot = p.hover == Some(Hit::Row(i));
+                        if hot {
+                            p.fill(card, BOX, 10)
+                        }
                         p.artwork(
-                            rect(ax, t + 38, size, size),
+                            rect(x, t + 36, size, size),
                             self.art.get(item.cover()),
                             &item.name,
-                            item.uri.starts_with("spotify:artist:"),
+                            artist,
                         );
-                        let dx = if compact { size + 14 } else { 10 };
-                        let dy = if compact { (ch - 40) / 2 } else { size + 10 };
-                        p.text(
-                            rect(x + dx, t + 31 + dy, w - dx - 8, 21),
-                            &item.name,
-                            BOLD,
-                            if hot { accent_color() } else { FG },
-                            0,
-                        );
-                        p.text(
-                            rect(x + dx, t + 52 + dy, w - dx - 8, 18),
-                            &item.caption(),
-                            SMALL,
-                            PALE,
-                            0,
-                        );
+                        let (dx, dy) = if compact {
+                            (size + 12, 36 + (size - 42) / 2)
+                        } else {
+                            (0, size + 41)
+                        };
+                        p.text(rect(x + dx, t + dy, w - dx, 22), &item.name, BOLD, FG, 0);
+                        if !artist {
+                            p.text(rect(x + dx, t + dy + 20, w - dx, 19), &item.caption(), SMALL, PALE, 0);
+                        }
                         p.zones.push((card, Hit::Row(i)));
                     }
                     first = last;
@@ -1503,30 +1517,28 @@ impl App {
                 let label = match view {
                     View::Open(d, _) => {
                         p.artwork(
-                            rect(start, 79, 96, 96),
+                            rect(start, 70, 112, 112),
                             self.art
                                 .get(d.image.as_deref().or(self.rows.portrait.as_deref())),
                             &d.name,
                             d.is_artist(),
                         );
-                        left += 114;
+                        left += 130;
                         if d.is_artist() {
-                            "ARTIST"
+                            "Artist"
                         } else if d.uri.starts_with("spotify:album:") {
-                            "ALBUM"
+                            "Album"
                         } else {
-                            "PLAYLIST"
+                            "Playlist"
                         }
                     }
-                    View::Search(..) => "SEARCH RESULTS",
-                    View::Likes => "YOUR COLLECTION",
-                    View::Queue => "UP NEXT",
-                    _ => "YOUR LIBRARY",
+                    View::Search(..) => "Results for",
+                    _ => "",
                 };
-                p.text(rect(left, 70, 260, 21), label, SMALL, accent_color(), 0);
+                p.text(rect(left, 68, 260, 21), label, SMALL, PALE, 0);
                 if matches!(view, View::Open(..)) {
-                    p.button(
-                        rect(end - 138, 69, 138, 26),
+                    p.ghost(
+                        rect(end - 122, 67, 130, 28),
                         Hit::OpenSpotify,
                         "Open in Spotify",
                         SMALL,
@@ -1534,7 +1546,7 @@ impl App {
                     );
                 }
                 p.text(
-                    rect(left, 90, end - left - 158, 44),
+                    rect(left - 2, if label.is_empty() { 78 } else { 90 }, end - left - 80, 48),
                     &view.name(),
                     TITLE,
                     FG,
@@ -1543,11 +1555,10 @@ impl App {
                 match view {
                     View::Search(_, kind) => {
                         for (i, k) in Kind::ALL.iter().enumerate() {
-                            p.button(
+                            p.tab(
                                 rect(left + i as i32 * 98, 145, 91, 33),
                                 Hit::Tab(*k),
                                 k.label(),
-                                SMALL,
                                 kind == k,
                             )
                         }
@@ -1562,11 +1573,10 @@ impl App {
                         .into_iter()
                         .enumerate()
                         {
-                            p.button(
+                            p.tab(
                                 rect(left + i as i32 * 92, 145, 87, 33),
                                 Hit::Artist(kind),
                                 label,
-                                SMALL,
                                 *tab == kind,
                             );
                         }
@@ -1594,11 +1604,10 @@ impl App {
                                 "Rediscover",
                                 "Saved mixes",
                             ][i];
-                            p.button(
+                            p.tab(
                                 rect(left + (i - offset) as i32 * 112, 145, 105, 33),
                                 Hit::Collection(i),
                                 label,
-                                SMALL,
                                 *view == collection(i),
                             );
                         }
@@ -1621,7 +1630,7 @@ impl App {
                         p.text(
                             rect(left + 220, 145, end - left - 225, 33),
                             if self.studio.draft {
-                                "Edited order   ·   Starts at #1"
+                                "Edited. Play order starts from the top."
                             } else {
                                 "Drag songs to reorder"
                             },
@@ -1693,37 +1702,27 @@ impl App {
                         0,
                     ),
                 }
-                p.text(
-                    rect(end - 115, 100, 112, 34),
-                    &format!("Page {}", self.req.offset / view.size() + 1),
-                    SMALL,
-                    PALE,
-                    DT_RIGHT,
-                );
+                if self.req.offset > 0 || self.rows.more {
+                    p.text(
+                        rect(end - 176, 145, 96, 33),
+                        &format!("Page {}", self.req.offset / view.size() + 1),
+                        SMALL,
+                        PALE,
+                        DT_RIGHT,
+                    );
+                }
                 if self.req.offset > 0 {
-                    p.button(
-                        rect(end - 83, 143, 37, 35),
-                        Hit::Back,
-                        "\u{e76b}",
-                        ICON,
-                        false,
-                    )
+                    p.ghost(rect(end - 72, 145, 35, 33), Hit::Back, "\u{e76b}", ICON, false)
                 }
                 if self.rows.more {
-                    p.button(
-                        rect(end - 38, 143, 37, 35),
-                        Hit::More,
-                        "\u{e76c}",
-                        ICON,
-                        false,
-                    )
+                    p.ghost(rect(end - 33, 145, 35, 33), Hit::More, "\u{e76c}", ICON, false)
                 }
                 let geo = crate::interactions::layout(w, h, view.grid());
                 let col = start + (end - start) * 54 / 100;
                 if !view.grid() {
-                    p.text(rect(start + 65, 181, 150, 26), "TITLE", SMALL, PALE, 0);
-                    p.text(rect(col, 181, 125, 26), "ALBUM", SMALL, PALE, 0);
-                    p.text(rect(end - 114, 181, 50, 26), "TIME", SMALL, PALE, DT_RIGHT);
+                    p.text(rect(start + 56, 181, 150, 26), "Title", SMALL, PALE, 0);
+                    p.text(rect(col, 181, 125, 26), "Album", SMALL, PALE, 0);
+                    p.text(rect(end - 114, 181, 50, 26), "Time", SMALL, PALE, DT_RIGHT);
                 }
                 for (j, (i, item)) in self
                     .rows
@@ -1739,61 +1738,44 @@ impl App {
                     let active = n.uri == item.uri;
                     let image = self.art.get(item.cover());
                     if view.grid() {
-                        let cw = (end - start + 12) / geo.cols as i32;
+                        let cw = (end - start + 20) / geo.cols as i32;
                         let x = start + cw * (j % geo.cols) as i32;
-                        let r = rect(x, t, cw - 12, geo.pitch - 10);
-                        p.fill(r, if hot { rgb(0x2c333d) } else { SIDE }, 14);
-                        let size = (geo.pitch - 80).min(cw - 34).min(160);
+                        let r = rect(x - 7, t - 4, cw - 6, geo.pitch - 6);
+                        if hot {
+                            p.fill(r, BOX, 10)
+                        }
+                        let size = (geo.pitch - 64).min(cw - 20).min(176);
                         let artist = item.uri.starts_with("spotify:artist:");
-                        p.artwork(
-                            rect(x + (cw - 12 - size) / 2, t + 10, size, size),
-                            image,
-                            &item.name,
-                            artist,
-                        );
-                        p.text(
-                            rect(x + 11, t + size + 16, cw - 34, 23),
-                            &item.name,
-                            BOLD,
-                            if hot { accent_color() } else { FG },
-                            DT_CENTER,
-                        );
-                        p.text(
-                            rect(x + 11, t + size + 40, cw - 34, 20),
-                            &item.caption(),
-                            SMALL,
-                            PALE,
-                            DT_CENTER,
-                        );
+                        p.artwork(rect(x, t + 3, size, size), image, &item.name, artist);
+                        p.text(rect(x, t + size + 8, cw - 20, 22), &item.name, BOLD, FG, 0);
+                        if !artist {
+                            p.text(
+                                rect(x, t + size + 28, cw - 20, 19),
+                                &item.caption(),
+                                SMALL,
+                                PALE,
+                                0,
+                            );
+                        }
                         p.zones.push((r, Hit::Row(i)));
                     } else {
-                        let r = rect(start, t, end - start, 54);
-                        if hot || active || i == self.selection {
-                            p.fill(
-                                r,
-                                if hot {
-                                    BOX
-                                } else if active {
-                                    rgb(0x1a332e)
-                                } else {
-                                    SIDE
-                                },
-                                9,
-                            );
+                        let r = rect(start - 8, t, end - start + 16, 54);
+                        if hot || i == self.selection {
+                            p.fill(r, if hot { BOX } else { SIDE }, 8);
                         }
                         p.zones.push((r, Hit::Row(i)));
                         if self.studio.drag.is_some_and(|(_, to)| to == i) {
                             p.fill(rect(start, t, end - start, 3), accent_color(), 0)
                         }
-                        p.artwork(rect(start + 9, t + 6, 42, 42), image, &item.name, false);
+                        p.artwork(rect(start, t + 6, 42, 42), image, &item.name, false);
                         p.text(
-                            rect(start + 65, t + 3, col - start - 80, 25),
+                            rect(start + 56, t + 3, col - start - 71, 25),
                             &item.name,
                             BOLD,
                             if active { accent_color() } else { FG },
                             0,
                         );
-                        let by = rect(start + 65, t + 27, col - start - 80, 23);
+                        let by = rect(start + 56, t + 27, col - start - 71, 23);
                         p.text(
                             by,
                             &item.artist(),
@@ -1831,11 +1813,11 @@ impl App {
                             DT_RIGHT,
                         );
                         if item.uri.starts_with("spotify:track:") {
-                            p.button(
-                                rect(end - 48, t + 10, 35, 34),
+                            p.ghost(
+                                rect(end - 40, t + 10, 36, 34),
                                 Hit::Add(i),
-                                if *view == View::Queue { "−" } else { "+" },
-                                BOLD,
+                                if *view == View::Queue { "\u{e738}" } else { "\u{e710}" },
+                                ICON,
                                 false,
                             );
                         }
@@ -1864,6 +1846,7 @@ impl App {
                                 View::Open(_, ArtistTab::Featured) => {
                                     "No guest releases returned for this artist."
                                 }
+                                View::Queue => "Nothing is queued. Press + on a song to add it.",
                                 _ => "Nothing here yet. Try a different search or category.",
                             }
                         },
@@ -1883,7 +1866,7 @@ impl App {
             let note = if !self.error.is_empty() {
                 &self.error
             } else if *view == View::Queue {
-                "Play order starts a new list   ·   Reset reloads Spotify’s queue"
+                "Play order starts a new list. Reset reloads Spotify’s queue."
             } else if !n.paired {
                 "Select Dialtone in Spotify’s device picker to pair."
             } else if self.busy {
@@ -1894,7 +1877,7 @@ impl App {
                         "Albums and singles Spotify lists under Appears On"
                     }
                     View::Open(_, ArtistTab::Playlists) => {
-                        "This Is and Radio search results   ·   Check the playlist owner"
+                        "This Is and Radio search results. Check the playlist owner."
                     }
                     View::Discover => {
                         "Releases from your top artists and favorites outside your last 50 plays"
@@ -1903,10 +1886,10 @@ impl App {
                         "Mixes and recurring playlists found by name in your saved playlists"
                     }
                     View::RecentLists => "Playlists identified in your last 50 plays",
-                    _ => "Select a cover to explore",
+                    _ => "",
                 }
             } else {
-                "Click an artist to explore   ·   + adds to queue"
+                "Click an artist or album to open it"
             };
             p.text(
                 rect(start, y - 31, end - start, 27),
@@ -1916,115 +1899,95 @@ impl App {
                 0,
             );
         }
-        p.fill(rect(0, y, w, 110), rgb(0x1b2127), 0);
+        p.fill(rect(0, y, w, 110), SIDE, 0);
         p.fill(rect(0, y, w, 1), LINE, 0);
         let cx = w / 2;
         p.artwork(
-            rect(20, y + 22, 62, 62),
+            rect(16, y + 16, 78, 78),
             self.art.get(n.cover.as_deref()),
             &n.name,
             false,
         );
-        let tw = (cx - 310).min(cx - (w / 6).min(240) - 162);
-        p.text(rect(96, y + 13, tw, 22), n.status, SMALL, accent_color(), 0);
-        p.text(rect(96, y + 35, tw, 27), &n.name, BOLD, FG, 0);
-        p.text(rect(96, y + 62, tw, 24), &n.by, SMALL, PALE, 0);
-        p.mode(rect(cx - 205, y + 14, 104, 36), Hit::Shuffle, shuffle, false);
-        p.mode(rect(cx + 101, y + 14, 104, 36), Hit::Repeat, repeat, false);
-        p.button(
-            rect(cx - 94, y + 13, 39, 39),
-            Hit::Prev,
-            "\u{e892}",
-            ICON,
-            false,
+        let steady = matches!(n.status, "Playing" | "Paused");
+        let track = n.uri.starts_with("spotify:track:");
+        let tw = cx - 128 - 110 - if track { 44 } else { 0 };
+        p.text(rect(110, y + 22, tw, 25), &n.name, BOLD, FG, 0);
+        p.text(
+            rect(110, y + 46, tw, 21),
+            if steady { &n.by } else { n.status },
+            SMALL,
+            if steady { PALE } else { accent_color() },
+            0,
         );
+        if track {
+            p.heart(
+                rect(cx - 168, y + 16, 38, 38),
+                self.saving,
+                self.favorite == Some(true),
+            );
+        }
+        p.modes(
+            rect(cx - 122, y + 16, 38, 38),
+            rect(cx + 84, y + 16, 38, 38),
+            shuffle,
+            repeat,
+        );
+        p.ghost(rect(cx - 76, y + 16, 38, 38), Hit::Prev, "\u{e892}", ICON, false);
+        p.ghost(rect(cx + 38, y + 16, 38, 38), Hit::Next, "\u{e893}", ICON, false);
         p.button(
-            rect(cx - 23, y + 9, 47, 47),
+            rect(cx - 23, y + 12, 46, 46),
             Hit::Play,
-            if n.status == "Playing" {
-                "\u{e769}"
-            } else {
-                "\u{e768}"
-            },
-            5,
+            if n.status == "Playing" { "\u{e769}" } else { "\u{e768}" },
+            ICON,
             true,
         );
-        p.button(
-            rect(cx + 55, y + 13, 39, 39),
-            Hit::Next,
-            "\u{e893}",
-            ICON,
-            false,
-        );
-        let span = (w / 6).min(240).min(cx - 277);
+        let span = (w / 5).min(cx - 270).min(340);
         p.text(
-            rect(cx - span - 61, y + 63, 51, 28),
+            rect(cx - span - 56, y + 68, 48, 24),
             &clock((progress * n.duration as f64) as u32),
             SMALL,
             PALE,
             DT_RIGHT,
         );
-        p.slider(rect(cx - span, y + 63, span * 2, 28), Hit::Seek, progress);
-        p.text(
-            rect(cx + span + 10, y + 63, 56, 28),
-            &clock(n.duration),
-            SMALL,
-            PALE,
-            0,
-        );
-        p.text(
-            rect(w - 209, y + 16, 32, 32),
+        p.slider(rect(cx - span, y + 66, span * 2, 28), Hit::Seek, progress);
+        p.text(rect(cx + span + 8, y + 68, 48, 24), &clock(n.duration), SMALL, PALE, 0);
+        p.ghost(
+            rect(w - 200, y + 18, 34, 34),
+            Hit::Mute,
             if vol < 0.005 { "\u{e74f}" } else { "\u{e767}" },
             ICON,
+            false,
+        );
+        p.slider(rect(w - 160, y + 19, 100, 32), Hit::Volume, vol);
+        p.text(
+            rect(w - 56, y + 18, 44, 34),
+            &format!("{:.0}%", vol * 100.),
+            SMALL,
             PALE,
             DT_CENTER,
         );
-        p.zones.push((rect(w - 209, y + 16, 32, 32), Hit::Mute));
-        p.button(
-            rect(w - 204, y + 62, 126, 31),
+        p.ghost(
+            rect(w - 200, y + 63, 188, 30),
             Hit::Output,
             if self.studio.remote.is_some() {
                 &n.device
             } else if !n.paired {
                 "Pair Dialtone"
             } else if n.active {
-                "Outputs  ▾"
+                "Playing on this PC"
             } else {
-                "Use Dialtone"
+                "Choose where to play"
             },
             SMALL,
-            n.active,
-        );
-        if n.uri.starts_with("spotify:track:") {
-            p.button(
-                rect(w - 71, y + 62, 54, 31),
-                Hit::Favorite,
-                if self.saving {
-                    "…"
-                } else if self.favorite == Some(true) {
-                    "♥"
-                } else {
-                    "♡"
-                },
-                BOLD,
-                self.favorite == Some(true),
-            );
-        }
-        p.slider(rect(w - 168, y + 16, 102, 32), Hit::Volume, vol);
-        p.text(
-            rect(w - 60, y + 16, 46, 32),
-            &format!("{:.0}%", vol * 100.),
-            SMALL,
-            FG,
-            DT_CENTER,
+            self.studio.remote.is_some(),
         );
         if self.info {
             p.zones.clear();
             let x = w / 2 - 289;
             let t = h / 2 - 268;
-            p.fill(rect(x - 1, t - 1, 580, 538), LINE, 20);
-            p.fill(rect(x, t, 578, 536), SIDE, 20);
-            p.text(rect(x + 16, t + 14, 116, 42), "Settings", TITLE, FG, 0);
+            p.fill(rect(x - 1, t - 1, 580, 538), LINE, 14);
+            p.fill(rect(x, t, 578, 536), SIDE, 14);
+            p.text(rect(x + 24, t + 14, 110, 42), "Settings", LEAD, FG, 0);
             p.button(
                 rect(x + 135, t + 16, 93, 36),
                 Hit::Panel(Panel::Blocked),
@@ -2055,7 +2018,7 @@ impl App {
             );
             p.text(
                 rect(x + 24, t + 66, 526, 27),
-                &format!("{}   •   {}   •   {}", n.device, n.quality, self.ram),
+                &format!("{}, {} quality, {}", n.device, n.quality.to_lowercase(), self.ram),
                 BOLD,
                 accent_color(),
                 0,
@@ -2072,9 +2035,9 @@ impl App {
                 rect(x + 186, t + 139, 180, 32),
                 Hit::AutoOutput,
                 if self.auto_output {
-                    "Local output at start   ·   On"
+                    "Local output at start: on"
                 } else {
-                    "Local output at start   ·   Off"
+                    "Local output at start: off"
                 },
                 SMALL,
                 self.auto_output,
@@ -2082,27 +2045,27 @@ impl App {
             p.button(
                 rect(x + 374, t + 139, 177, 32),
                 Hit::AutoLogin,
-                if self.memory_only { "Memory-only session" } else if self.auto_login { "Auto sign-in   ·   On" } else { "Auto sign-in   ·   Off" },
+                if self.memory_only { "Memory-only session" } else if self.auto_login { "Auto sign-in: on" } else { "Auto sign-in: off" },
                 SMALL,
                 self.auto_login && !self.memory_only,
             );
             p.button(
                 rect(x + 24, t + 177, 259, 32),
                 Hit::Startup,
-                if self.startup { "Start with Windows   ·   On" } else { "Start with Windows   ·   Off" },
+                if self.startup { "Start with Windows: on" } else { "Start with Windows: off" },
                 SMALL,
                 self.startup,
             );
             p.button(
                 rect(x + 292, t + 177, 259, 32),
                 Hit::CloseTray,
-                if self.close_tray { "Close button hides to tray   ·   On" } else { "Close button hides to tray   ·   Off" },
+                if self.close_tray { "Close button hides to tray: on" } else { "Close button hides to tray: off" },
                 SMALL,
                 self.close_tray,
             );
             p.text(
                 rect(x + 24, t + 220, 530, 26),
-                "AUDIO   /   NEXT DIALTONE-MANAGED SOLOIST START",
+                "Audio changes apply the next time Soloist starts",
                 SMALL,
                 accent_color(),
                 0,
@@ -2162,9 +2125,9 @@ impl App {
             p.text(rect(x+24,t + 378,529,48),"Exclusive access may silence other apps. It does not raise the stream bitrate. Restart Dialtone to apply audio changes.",SMALL,PALE,DT_WORDBREAK);
             p.fill(rect(x + 24, t + 429, 530, 1), LINE, 0);
             p.text(rect(x + 24, t + 436, 126, 30), "Accent color", BOLD, FG, 0);
-            for (i, name) in ["Mint", "Sky", "Iris", "Peach"].into_iter().enumerate() {
+            for (i, name) in ACCENTS.into_iter().enumerate() {
                 p.button(
-                    rect(x + 174 + 95 * i as i32, t + 436, 91, 30),
+                    rect(x + 151 + 81 * i as i32, t + 436, 76, 30),
                     Hit::Theme(i),
                     name,
                     SMALL,
@@ -2311,10 +2274,10 @@ impl App {
                 [
                     View::Home,
                     View::Discover,
+                    View::Queue,
                     View::Likes,
                     View::Playlists,
                     View::Albums,
-                    View::Queue,
                     View::TopArtists,
                     View::TopSongs,
                     View::Recent,
@@ -2402,7 +2365,7 @@ impl App {
                             }
                         }
                         Hit::Shuffle => sp.shuffle(!self.shuffled())?,
-                        Hit::Repeat => sp.repeat(!self.repeating())?,
+                        Hit::Repeat => sp.repeat(self.repeating().next())?,
                         Hit::Prev => sp.prev()?,
                         Hit::Next => sp.next()?,
                         Hit::Play
@@ -2457,19 +2420,20 @@ impl App {
             self.recovery.resume = None;
             self.recovery.seek = None;
         }
-        let mode = match k {
-            Hit::Shuffle => Some((0, !self.shuffled())),
-            Hit::Repeat => Some((1, !self.repeating())),
-            _ => None,
-        };
+        let (shuffle, repeat) = (!self.shuffled(), self.repeating().next());
         match self.action(h, k, v.clamp(0., 1.)) {
             Err(e) => self.error = e.to_string(),
-            Ok(()) => {
-                if let Some((i, target)) = mode {
+            Ok(()) => match k {
+                Hit::Shuffle => {
                     self.error.clear();
-                    self.modes[i].set(target, Instant::now());
+                    self.modes.shuffle.set(shuffle, Instant::now())
                 }
-            }
+                Hit::Repeat => {
+                    self.error.clear();
+                    self.modes.repeat.set(repeat, Instant::now())
+                }
+                _ => {}
+            },
         }
         self.hover = None;
         invalidate(h);
@@ -2914,7 +2878,7 @@ pub fn run() -> anyhow::Result<()> {
         if let Some(index) = path()
             .and_then(|p| std::fs::read_to_string(p.with_file_name("accent")).ok())
             .and_then(|v| v.parse::<usize>().ok())
-            .filter(|&i| i < 4)
+            .filter(|&i| i < ACCENTS.len())
         {
             THEME.set(index);
         }
