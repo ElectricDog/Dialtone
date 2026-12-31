@@ -43,6 +43,9 @@ impl Lyrics {
         out.sort_by_key(|x| x.0);
         Self(out)
     }
+    pub fn start(&self, line: usize) -> Option<u32> {
+        self.0.get(line).map(|v| v.0)
+    }
     pub fn at(&self, pos: u32) -> Option<usize> {
         self.0.partition_point(|v| v.0 <= pos).checked_sub(1)
     }
@@ -107,28 +110,6 @@ pub fn reorder<T>(rows: &mut Vec<T>, from: usize, to: usize) -> bool {
     rows.insert(to, item);
     true
 }
-pub fn spectrum(samples: &[f32], rate: u32) -> [f32; 32] {
-    let mut bands = [0.; 32];
-    if samples.len() < 16 || rate == 0 {
-        return bands;
-    }
-    for (i, b) in bands.iter_mut().enumerate() {
-        let f = 60. * (200f32).powf(i as f32 / 31.);
-        if f >= rate as f32 * 0.5 {
-            continue;
-        }
-        let k = 2. * (std::f32::consts::TAU * f / rate as f32).cos();
-        let (mut a, mut z) = (0., 0.);
-        for &s in samples {
-            let v = s + k * a - z;
-            z = a;
-            a = v;
-        }
-        let power = (a * a + z * z - k * a * z).max(0.).sqrt() / samples.len() as f32;
-        *b = (power * 18.).sqrt().min(1.);
-    }
-    bands
-}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -138,7 +119,12 @@ mod tests {
         assert_eq!(l.at(999), None);
         assert_eq!(l.at(3100), Some(2));
         assert_eq!(l.at(1900), Some(1));
-        assert_eq!(l.at(1050), Some(0))
+        assert_eq!(l.at(1050), Some(0));
+        // Jumping to a line highlights that line.
+        for i in 0..3 {
+            assert_eq!(l.at(l.start(i).unwrap()), Some(i));
+        }
+        assert_eq!(l.start(3), None);
     }
     #[test]
     fn drag_both_ways() {
@@ -148,15 +134,5 @@ mod tests {
         assert!(reorder(&mut r, 2, 0));
         assert!(!reorder(&mut r, 3, 0));
         assert_eq!(r, [1, 2, 3])
-    }
-    #[test]
-    fn spectral_peak() {
-        assert_eq!(spectrum(&[0.; 1024], 48000), [0.; 32]);
-        let f = 60. * 200f32.powf(16. / 31.);
-        let s = (0..2048)
-            .map(|t| 0.04 * (std::f32::consts::TAU * t as f32 * f / 48000.).sin())
-            .collect::<Vec<_>>();
-        let b = spectrum(&s, 48000);
-        assert!(b[16] > b[5] && b[16] > b[24]);
     }
 }

@@ -14,8 +14,6 @@ pub enum Panel {
     #[default]
     Closed,
     Lyrics,
-    Bars,
-    Mirror,
     Outputs,
     Blocked,
 }
@@ -39,7 +37,6 @@ pub struct Studio {
     lyrics: Option<Lyrics>,
     message: String,
     lookup: Option<oneshot::Receiver<anyhow::Result<Lyrics>>>,
-    pub meter: Option<audio_meter::Meter>,
 }
 fn block_path() -> anyhow::Result<PathBuf> {
     Ok(path()
@@ -133,8 +130,7 @@ impl Studio {
         let title = match self.panel {
             Panel::Lyrics => "SYNCHRONIZED LYRICS    /    LRCLIB",
             Panel::Outputs => "SPOTIFY CONNECT",
-            Panel::Blocked => "BLOCKED ARTISTS    /    SELECT TO ALLOW",
-            _ => "VISUALIZER    /    WINDOWS DEFAULT OUTPUT",
+            _ => "BLOCKED ARTISTS    /    SELECT TO ALLOW",
         };
         p.text(rect(32, 18, w - 260, 28), title, SMALL, accent_color(), 0);
         if matches!(self.panel, Panel::Outputs | Panel::Blocked) {
@@ -234,16 +230,25 @@ impl Studio {
                         continue;
                     }
                     let lit = Some(i) == now;
-                    if lit {
-                        p.fill(rect(42, y, w - 84, 44), SIDE, 18)
+                    let hot = p.hover == Some(Hit::Line(i));
+                    let row = rect(42, y, w - 84, 44);
+                    if lit || hot {
+                        p.fill(row, if lit { SIDE } else { BOX }, 18)
                     }
                     p.text(
                         rect(54, y, w - 108, 44),
                         if s.is_empty() { "•  •  •" } else { s },
                         if lit { BOLD } else { TEXT },
-                        if lit { accent_color() } else { PALE },
+                        if lit {
+                            accent_color()
+                        } else if hot {
+                            FG
+                        } else {
+                            PALE
+                        },
                         DT_CENTER,
                     );
+                    p.zones.push((row, Hit::Line(i)));
                 }
             } else {
                 p.text(
@@ -258,49 +263,6 @@ impl Studio {
                     DT_CENTER,
                 )
             }
-        } else {
-            let mirror = self.panel == Panel::Mirror;
-            p.button(
-                rect(w - 228, 20, 106, 36),
-                Hit::Panel(if mirror { Panel::Bars } else { Panel::Mirror }),
-                if mirror { "Spectrum" } else { "Mirror" },
-                TEXT,
-                false,
-            );
-            if let Some(rx) = &self.meter {
-                if rx.has_changed().is_err() {
-                    p.text(
-                        rect(12, mid, w - 24, 32),
-                        "Output unavailable. Use a shared float audio device and reopen Visuals.",
-                        TEXT,
-                        GOLD,
-                        DT_CENTER,
-                    );
-                    return;
-                }
-                let step = (w - 96) / 32;
-                for (i, v) in rx.borrow().iter().enumerate() {
-                    let height = 4 + ((h - 180) as f32 * v) as i32;
-                    let x = (w - step * 32) / 2 + i as i32 * step;
-                    let y = if mirror {
-                        mid + 20 - height / 2
-                    } else {
-                        h - 68 - height
-                    };
-                    p.fill(
-                        rect(x, y, step - 5, height),
-                        if i % 4 == 0 { FG } else { accent_color() },
-                        6,
-                    )
-                }
-            }
-            p.text(
-                rect(20, h - 60, w - 40, 24),
-                "Includes all sound on this PC’s default output   ·   Local processing only",
-                SMALL,
-                PALE,
-                DT_CENTER,
-            );
         }
     }
 }
@@ -450,20 +412,6 @@ impl App {
             dirty = true;
         }
         let visible = !self.mini && unsafe { IsWindowVisible(h) != 0 && IsIconic(h) == 0 };
-        if matches!(self.studio.panel, Panel::Bars | Panel::Mirror) {
-            if !visible && self.studio.meter.take().is_some() {
-                unsafe {
-                    KillTimer(h, 2);
-                }
-            }
-            if visible
-                && self.studio.meter.is_none()
-                && let Err(e) = self.set_panel(h, self.studio.panel)
-            {
-                self.error = e.to_string();
-                let _ = self.set_panel(h, Panel::Closed);
-            }
-        }
         if visible {
             self.studio.lines(&self.now, &self.runtime);
         }
@@ -479,19 +427,6 @@ impl App {
         Ok(())
     }
     pub fn set_panel(&mut self, h: HWND, panel: Panel) -> anyhow::Result<()> {
-        unsafe {
-            KillTimer(h, 2);
-        }
-        if matches!(panel, Panel::Bars | Panel::Mirror) {
-            if self.studio.meter.is_none() {
-                self.studio.meter = Some(audio_meter::start()?)
-            }
-            unsafe {
-                SetTimer(h, 2, 40, None);
-            }
-        } else {
-            self.studio.meter = None
-        }
         if panel != Panel::Lyrics {
             self.studio.lookup = None;
             self.studio.lyrics = None;
@@ -507,6 +442,23 @@ impl App {
         match hit {
             Hit::Panel(panel) => self.set_panel(h, panel)?,
             Hit::Consent => self.studio.consent = true,
+            Hit::Line(i) => {
+                // Ignore a click that lands just as the song changes.
+                let start = self
+                    .studio
+                    .lyrics
+                    .as_ref()
+                    .filter(|_| self.studio.track == self.now.uri && self.now.duration > 0)
+                    .and_then(|l| l.start(i));
+                if let Some(ms) = start {
+                    let ms = ms.min(self.now.duration - 1);
+                    if let Some(k) = self.studio.remote.clone() {
+                        self.send_op(Command::Control(k, format!("seek?position_ms={ms}")))?
+                    } else if let Some(s) = &self.live {
+                        s.engine.control.set_position_ms(ms)?
+                    }
+                }
+            }
             Hit::Output => {
                 self.studio.devices.clear();
                 self.set_panel(h, Panel::Outputs)?;

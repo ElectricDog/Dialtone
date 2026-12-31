@@ -1,7 +1,5 @@
 // Window handles and all GDI objects stay on the creating thread.
 // The only unsafe operations are Win32 calls and the OS-provided window messages.
-#[path = "audio_meter.rs"]
-mod audio_meter;
 #[path = "smooth.rs"]
 mod smooth;
 #[path = "studio.rs"]
@@ -154,6 +152,7 @@ impl Drop for Fonts {
 enum Hit {
     Panel(Panel),
     Consent,
+    Line(usize),
     Choose(usize),
     Page(bool),
     NameList,
@@ -538,7 +537,7 @@ impl App {
             let (x, y, w) = if self.live.is_none() {
                 (self.width / 2 - 198, self.height / 2 - 77, 396)
             } else {
-                (309, 24, self.width - 674)
+                (309, 24, self.width - 585)
             };
             MoveWindow(
                 self.secret,
@@ -1221,18 +1220,11 @@ impl App {
                     false,
                 )
             }
-            p.fill(rect(265, 15, w - 614, 41), BOX, 20);
+            p.fill(rect(265, 15, w - 525, 41), BOX, 20);
             p.button(
-                rect(end - 307, 16, 80, 39),
+                rect(end - 218, 16, 80, 39),
                 Hit::Panel(Panel::Lyrics),
                 "Lyrics",
-                TEXT,
-                false,
-            );
-            p.button(
-                rect(end - 220, 16, 82, 39),
-                Hit::Panel(Panel::Bars),
-                "Visuals",
                 TEXT,
                 false,
             );
@@ -2537,11 +2529,6 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: usize, lp: isize) -> isize
                     }
                 }
                 WM_PAINT => app.paint(h),
-                WM_TIMER if wp == 2 => {
-                    if IsIconic(h) == 0 && IsWindowVisible(h) != 0 && !app.mini {
-                        invalidate(h)
-                    }
-                }
                 WM_TIMER => {
                     let full = app.tick(h);
                     if IsIconic(h) == 0 && IsWindowVisible(h) != 0 {
