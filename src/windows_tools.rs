@@ -9,6 +9,7 @@ pub const TRAY: u32 = WM_APP + 13;
 pub const HIDE: u32 = WM_APP + 14;
 pub const PIN: u32 = WM_APP + 15;
 pub const SHOW: u32 = WM_APP + 16;
+pub const COMMAND: u32 = WM_APP + 17;
 
 const RUN: *const u16 = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 fn startup_command() -> anyhow::Result<Vec<u16>> {

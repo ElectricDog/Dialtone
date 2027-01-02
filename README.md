@@ -69,6 +69,8 @@ When you see **Soloist online** in the bottom left, you are ready to play music.
 
 **Keep playing in the background.** Click **Tray** to hide the window. Click the Dialtone icon near the clock to bring it back. Right-click the icon to quit.
 
+**Taskbar menu.** Right-click the Dialtone icon in the taskbar to play, pause, skip, like the song, switch to the mini player or quit.
+
 **Play somewhere else.** Click the text under the volume slider to choose another Spotify device.
 
 **Hide an artist.** Right-click a song or artist and choose **Don't play this artist**. Undo it in **Settings → Blocked**.
@@ -181,6 +183,17 @@ The digest shows that the download arrived intact. It is not a publisher signatu
 <summary><b>Advanced options</b></summary>
 
 `Dialtone.exe --setup` opens the setup screen once.
+
+These commands control the Dialtone that is already open. You can use them with a Stream Deck or a macro key:
+
+| Command | What it does |
+|---|---|
+| `Dialtone.exe --play-pause` | Play or pause |
+| `Dialtone.exe --next` | Next song |
+| `Dialtone.exe --previous` | Previous song |
+| `Dialtone.exe --like` | Like or unlike the song |
+| `Dialtone.exe --mini` | Switch between the mini player and full size |
+| `Dialtone.exe --quit` | Quit |
 
 | Environment variable | What it does |
 |---|---|

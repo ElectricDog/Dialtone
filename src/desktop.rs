@@ -6,6 +6,8 @@ mod smooth;
 mod studio;
 use dialtone::api::control::Command;
 use studio::Panel;
+#[path = "tasks.rs"]
+mod tasks;
 #[path = "windows_tools.rs"]
 mod windows_tools;
 use dialtone::{
@@ -2707,6 +2709,33 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: usize, lp: isize) -> isize
             windows_tools::restore(h);
             return 0;
         }
+        if msg == windows_tools::COMMAND {
+            let hit = match wp {
+                1 => Hit::Play,
+                2 => Hit::Next,
+                3 => Hit::Prev,
+                4 => Hit::Favorite,
+                5 => {
+                    windows_tools::restore(h);
+                    PostMessageW(h, windows_tools::SWITCH, 0, 0);
+                    return 0;
+                }
+                tasks::QUIT => {
+                    PostMessageW(h, WM_CLOSE, 0, 0);
+                    return 0;
+                }
+                _ => return 0,
+            };
+            APP.with(|c| {
+                if let Ok(mut guard) = c.try_borrow_mut()
+                    && let Some(app) = guard.as_mut()
+                    && app.live.is_some()
+                {
+                    app.click(h, hit, 0.)
+                }
+            });
+            return 0;
+        }
         // Only the close button and Alt+F4. Quit, updates and sign-out still exit.
         if msg == WM_SYSCOMMAND
             && wp & 0xfff0 == SC_CLOSE as usize
@@ -2964,12 +2993,19 @@ pub fn run() -> anyhow::Result<()> {
     unsafe {
         let other = FindWindowW(class, null());
         if !other.is_null() {
-            if !background {
+            if let Some(id) = tasks::requested() {
+                AllowSetForegroundWindow(u32::MAX);
+                PostMessageW(other, windows_tools::COMMAND, id, 0);
+            } else if !background {
                 AllowSetForegroundWindow(u32::MAX);
                 PostMessageW(other, windows_tools::SHOW, 0, 0);
             }
             return Ok(());
         }
+    }
+    // Nothing is open to quit. Every other command opens Dialtone.
+    if tasks::requested() == Some(tasks::QUIT) {
+        return Ok(());
     }
     let _graphics = smooth::Graphics::start()?;
     auth::GUI.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -3082,6 +3118,7 @@ pub fn run() -> anyhow::Result<()> {
         APP.with(|c| c.replace(Some(app)));
         ShowWindow(h, SW_SHOW);
         SetTimer(h, 1, 250, None);
+        tasks::register();
         SetFocus(if connecting { h } else { edit });
         let mut msg: MSG = zeroed();
         loop {
