@@ -77,7 +77,7 @@ When you see **Soloist online** in the bottom left, you are ready to play music.
 
 | Setting | What it does |
 |---|---|
-| Start with Windows | Opens Dialtone in the tray when you sign in to Windows |
+| Start with Windows | Opens Dialtone when you sign in to Windows |
 | Close button hides to tray | Keeps music playing when you close the window |
 | Local output at start | Makes this PC the active Spotify player when Dialtone opens |
 | Accent color | Changes the button color. **Album** matches the cover that is playing |

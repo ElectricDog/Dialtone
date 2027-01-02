@@ -2707,13 +2707,6 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: usize, lp: isize) -> isize
             windows_tools::restore(h);
             return 0;
         }
-        // Explorer may not be ready for icons this early in a Windows start.
-        if msg == WM_TIMER && wp == 3 {
-            if IsWindowVisible(h) != 0 || windows_tools::tray(h, true) {
-                KillTimer(h, 3);
-            }
-            return 0;
-        }
         // Only the close button and Alt+F4. Quit, updates and sign-out still exit.
         if msg == WM_SYSCOMMAND
             && wp & 0xfff0 == SC_CLOSE as usize
@@ -2965,6 +2958,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: usize, lp: isize) -> isize
 }
 pub fn run() -> anyhow::Result<()> {
     let class = w!("DialtoneDesktop");
+    // Passed when Windows starts Dialtone. The window still opens. Only the sign-in waits longer.
     let background = std::env::args_os().any(|arg| arg == "--background");
     // One copy at a time: a second launch brings back the first, even from the tray.
     unsafe {
@@ -3086,15 +3080,8 @@ pub fn run() -> anyhow::Result<()> {
         }
         let connecting = app.joining.is_some();
         APP.with(|c| c.replace(Some(app)));
-        if background {
-            if !windows_tools::tray(h, true) {
-                SetTimer(h, 3, 2000, None);
-            }
-            windows_tools::sleep(h);
-        } else {
-            ShowWindow(h, SW_SHOW);
-            SetTimer(h, 1, 250, None);
-        }
+        ShowWindow(h, SW_SHOW);
+        SetTimer(h, 1, 250, None);
         SetFocus(if connecting { h } else { edit });
         let mut msg: MSG = zeroed();
         loop {
